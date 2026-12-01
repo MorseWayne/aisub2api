@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -125,7 +126,61 @@ pub enum Overlay {
     Picker(PickerOverlay),
     Loading(LoadingOverlay),
     OAuth(OAuthOverlay),
+    Detail(DetailOverlay),
     Help,
+}
+
+/// Scrollable full-detail overlay for long read-only values (e.g. OAuth account identity).
+#[derive(Debug, Clone)]
+pub struct DetailOverlay {
+    pub provider_id: String,
+    pub provider_type: ProviderType,
+    pub account: String,
+    pub shared_ids: Vec<String>,
+    pub scroll: u16,
+    pub max_scroll: Cell<Option<u16>>,
+}
+
+impl DetailOverlay {
+    pub fn new(
+        provider_id: String,
+        provider_type: ProviderType,
+        account: String,
+        shared_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            provider_id,
+            provider_type,
+            account,
+            shared_ids,
+            scroll: 0,
+            max_scroll: Cell::new(None),
+        }
+    }
+
+    pub fn scroll_up(&mut self, amount: u16) {
+        let current = match self.max_scroll.get() {
+            Some(max) => self.scroll.min(max),
+            None => self.scroll,
+        };
+        self.scroll = current.saturating_sub(amount);
+    }
+
+    pub fn scroll_down(&mut self, amount: u16) {
+        let next = match self.max_scroll.get() {
+            Some(max) => self.scroll.min(max).saturating_add(amount).min(max),
+            None => self.scroll.saturating_add(amount),
+        };
+        self.scroll = next;
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll = 0;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll = self.max_scroll.get().unwrap_or(u16::MAX);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +411,13 @@ pub enum ProviderCheckStatus {
     Failed(String),
 }
 
+/// Cached local OAuth account summary for a provider type (shared across configs of that type).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedOAuthAccount {
+    pub provider_type: ProviderType,
+    pub summary: String,
+}
+
 /// Live metrics fetched from a running server.
 #[derive(Debug, Clone, Default)]
 pub struct LiveMetrics {
@@ -511,6 +573,10 @@ pub struct App {
     pub provider_check_rx: Option<std::sync::mpsc::Receiver<ProviderCheckResult>>,
     /// Last known provider connectivity/auth status by provider ID.
     pub provider_statuses: HashMap<String, ProviderCheckStatus>,
+    /// Cached local OAuth account summaries keyed by provider type (no disk I/O during render).
+    pub oauth_accounts: Vec<CachedOAuthAccount>,
+    /// Last time cached OAuth account summaries were refreshed from local auth files.
+    pub last_oauth_accounts_refresh_at: Option<Instant>,
 }
 
 impl App {
@@ -543,7 +609,52 @@ impl App {
             oauth_device_info: None,
             provider_check_rx: None,
             provider_statuses: HashMap::new(),
+            oauth_accounts: Vec::new(),
+            last_oauth_accounts_refresh_at: None,
         }
+    }
+
+    pub fn cached_oauth_account(&self, provider_type: &ProviderType) -> Option<&str> {
+        self.oauth_accounts
+            .iter()
+            .find(|entry| &entry.provider_type == provider_type)
+            .map(|entry| entry.summary.as_str())
+    }
+
+    pub fn selected_provider_oauth_account(&self) -> Option<(String, ProviderType, String)> {
+        if self.nav != NavItem::Providers || self.settings.providers.is_empty() {
+            return None;
+        }
+        let idx = self
+            .content_idx
+            .min(self.settings.providers.len().saturating_sub(1));
+        let (id, cfg) = self.settings.providers.iter().nth(idx)?;
+        let pt = cfg.resolve_type(id);
+        let account = self.cached_oauth_account(&pt)?;
+        Some((id.clone(), pt, account.to_string()))
+    }
+
+    pub fn provider_ids_for_type(&self, provider_type: &ProviderType) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .settings
+            .providers
+            .iter()
+            .filter(|(id, cfg)| cfg.resolve_type(id) == *provider_type)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn prune_oauth_accounts(&mut self) {
+        let configured: Vec<ProviderType> = self
+            .settings
+            .providers
+            .iter()
+            .map(|(id, cfg)| cfg.resolve_type(id))
+            .collect();
+        self.oauth_accounts
+            .retain(|entry| configured.contains(&entry.provider_type));
     }
 
     pub fn mark_dirty(&mut self) {

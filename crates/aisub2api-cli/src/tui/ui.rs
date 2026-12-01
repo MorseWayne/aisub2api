@@ -57,6 +57,7 @@ pub fn render(f: &mut Frame, app: &App) {
             Overlay::Picker(picker) => widgets::render_picker_overlay(f, body[1], picker),
             Overlay::Loading(loading) => widgets::render_loading_overlay(f, body[1], loading),
             Overlay::OAuth(oauth) => widgets::render_oauth_overlay(f, body[1], oauth),
+            Overlay::Detail(detail) => widgets::render_detail_overlay(f, body[1], detail),
             Overlay::Help => widgets::render_help_overlay(f, body[1]),
         }
     }
@@ -92,6 +93,7 @@ fn get_footer_hints(app: &App) -> (Vec<HintPair>, Vec<HintPair>) {
             Overlay::Picker(_) => vec![("↑↓", "move"), ("Enter", "select"), ("Esc", "cancel")],
             Overlay::Loading(_) => vec![("Esc", "cancel")],
             Overlay::OAuth(_) => vec![("c", "copy code"), ("u", "copy url"), ("Esc", "cancel")],
+            Overlay::Detail(_) => vec![("↑↓", "scroll"), ("PgUp/PgDn", "page"), ("Esc", "close")],
             Overlay::Help => vec![("Esc", "Close")],
         };
         return (vec![], acts);
@@ -108,24 +110,33 @@ fn get_footer_hints(app: &App) -> (Vec<HintPair>, Vec<HintPair>) {
         ],
         Focus::Content => {
             if app.nav == NavItem::Providers {
+                let has_oauth_account = app.selected_provider_oauth_account().is_some();
                 match app.provider_focus {
-                    ProviderFocus::List => vec![
-                        ("→/Enter", "detail"),
-                        ("a", "add"),
-                        ("d", "delete"),
-                        ("o", "auth"),
-                        ("t", "test"),
-                        ("Esc", "back"),
-                        ("?", "help"),
-                    ],
-                    ProviderFocus::Detail => vec![
-                        ("e/Enter", "edit"),
-                        ("o", "auth"),
-                        ("t", "test"),
-                        ("←/Esc", "list"),
-                        ("Ctrl+S", "save"),
-                        ("?", "help"),
-                    ],
+                    ProviderFocus::List => {
+                        let mut acts = vec![
+                            ("→/Enter", "detail"),
+                            ("a", "add"),
+                            ("d", "delete"),
+                            ("o", "auth"),
+                            ("t", "test"),
+                        ];
+                        if has_oauth_account {
+                            acts.push(("i", "account"));
+                        }
+                        acts.push(("Esc", "back"));
+                        acts.push(("?", "help"));
+                        acts
+                    }
+                    ProviderFocus::Detail => {
+                        let mut acts = vec![("e/Enter", "edit"), ("o", "auth"), ("t", "test")];
+                        if has_oauth_account {
+                            acts.push(("i", "account"));
+                        }
+                        acts.push(("←/Esc", "list"));
+                        acts.push(("Ctrl+S", "save"));
+                        acts.push(("?", "help"));
+                        acts
+                    }
                 }
             } else if app.nav == NavItem::Model {
                 vec![

@@ -1,8 +1,7 @@
 //! Model cache partitioning only; decoding claims here does not validate a token.
 
-use super::auth::ChatGptToken;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
+use super::auth::{ChatGptToken, decode_claims};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(super) fn with_routing_headers(
@@ -53,20 +52,10 @@ impl ChatGptToken {
     }
 }
 
-fn decode_claims(token: &str) -> Option<Value> {
-    let mut parts = token.split('.');
-    parts.next()?;
-    let payload = parts.next()?;
-    parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
     fn token(account: &str, user: &str, plan: &str, signature: &str) -> ChatGptToken {
         let claims = json!({"https://api.openai.com/auth": {
@@ -80,6 +69,7 @@ mod tests {
             refresh_token: "unused".to_string(),
             expires_at: i64::MAX,
             account_id: Some(account.to_string()),
+            email: None,
         }
     }
 

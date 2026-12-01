@@ -14,31 +14,62 @@ use super::super::app::LiveModelMetrics;
 use super::super::app::ModelCapability;
 use super::super::app::ObservabilitySummary;
 use super::super::{theme, widgets};
+use aisub2api_config::settings::ProviderType;
 use aisub2api_providers::provider::{RateLimitSnapshot, RateLimitSource, RateLimitWindow};
 
+struct DashboardOAuthAccountRow<'a> {
+    provider_type: &'a ProviderType,
+    summary: &'a str,
+    provider_ids: Vec<String>,
+}
+
 pub fn render_dashboard(f: &mut Frame, app: &App, area: Rect) {
-    // Four-row layout for dashboard cards
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(6),
-            Constraint::Min(0),
-        ])
-        .split(area);
+    let oauth_rows = dashboard_oauth_account_rows(app);
+    let (top_row, mid_row, accounts_row, quota_row, usage_row) = if oauth_rows.is_empty() {
+        // Four-row layout for dashboard cards
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        (rows[0], rows[1], None, rows[2], rows[3])
+    } else {
+        let accounts_h = (oauth_rows.len() as u16 + 2).min(4);
+        let quota_h = if area.height <= 20 && accounts_h >= 4 {
+            4
+        } else if area.height >= 30 {
+            6
+        } else {
+            5
+        };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(7),
+                Constraint::Length(5),
+                Constraint::Length(accounts_h),
+                Constraint::Length(quota_h),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        (rows[0], rows[1], Some(rows[2]), rows[3], rows[4])
+    };
 
     // Top row: Overview + Metrics side by side
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[0]);
+        .split(top_row);
 
-    // Bottom row: Server + Limits side by side
+    // Middle row: Server + Limits side by side
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[1]);
+        .split(mid_row);
 
     // Overview card
     let overview = widgets::render_content_frame(f, top_cols[0], app, "Overview");
@@ -154,11 +185,149 @@ pub fn render_dashboard(f: &mut Frame, app: &App, area: Rect) {
         ],
     );
 
+    // OAuth accounts card (only shown when OAuth providers have cached summaries)
+    if let Some(accounts_area) = accounts_row {
+        render_oauth_accounts_card(f, app, accounts_area, &oauth_rows);
+    }
+
     // ChatGPT quota card
-    render_rate_limit_card(f, app, rows[2]);
+    render_rate_limit_card(f, app, quota_row);
 
     // Usage overview section (takes remaining space)
-    render_model_usage(f, app, rows[3]);
+    render_model_usage(f, app, usage_row);
+}
+
+fn dashboard_oauth_account_rows(app: &App) -> Vec<DashboardOAuthAccountRow<'_>> {
+    app.oauth_accounts
+        .iter()
+        .filter_map(|entry| {
+            let provider_ids = app.provider_ids_for_type(&entry.provider_type);
+            (!provider_ids.is_empty()).then_some(DashboardOAuthAccountRow {
+                provider_type: &entry.provider_type,
+                summary: entry.summary.as_str(),
+                provider_ids,
+            })
+        })
+        .collect()
+}
+
+fn oauth_type_short_label(provider_type: &ProviderType) -> &str {
+    match provider_type {
+        ProviderType::ChatGPT => "ChatGPT",
+        ProviderType::Copilot => "Copilot",
+        other => other.display_name(),
+    }
+}
+
+fn oauth_summary_style(summary: &str) -> Style {
+    if summary.eq_ignore_ascii_case("not signed in") {
+        Style::default().fg(theme::WARN)
+    } else if summary.eq_ignore_ascii_case("identity unknown") {
+        Style::default().fg(theme::FG_DIM)
+    } else {
+        Style::default().fg(theme::ACCENT)
+    }
+}
+
+fn format_dashboard_oauth_account_parts(
+    provider_type: &ProviderType,
+    summary: &str,
+    provider_ids: &[String],
+    max_chars: usize,
+) -> (String, Option<String>) {
+    let summary_chars = summary.chars().count();
+
+    if provider_ids.len() > 1 {
+        let full_suffix = format!(
+            " · shared ({}: {})",
+            provider_ids.len(),
+            provider_ids.join(", ")
+        );
+        if summary_chars + full_suffix.chars().count() <= max_chars {
+            return (summary.to_string(), Some(full_suffix));
+        }
+
+        let compact_suffix = format!(" · shared ({} configs)", provider_ids.len());
+        if summary_chars + compact_suffix.chars().count() <= max_chars {
+            return (summary.to_string(), Some(compact_suffix));
+        }
+        // Only keep a shared suffix if it leaves enough room for the account identity itself.
+        let min_identity_with_compact = summary_chars.min(18);
+        if max_chars >= compact_suffix.chars().count() + min_identity_with_compact {
+            let budget = max_chars - compact_suffix.chars().count();
+            return (truncate_name(summary, budget), Some(compact_suffix));
+        }
+
+        let tiny_suffix = format!(" · shared ({})", provider_ids.len());
+        let min_identity_with_tiny = summary_chars.min(14);
+        if max_chars >= tiny_suffix.chars().count() + min_identity_with_tiny {
+            let budget = max_chars - tiny_suffix.chars().count();
+            return (truncate_name(summary, budget), Some(tiny_suffix));
+        }
+
+        let micro_suffix = format!(" (x{})", provider_ids.len());
+        let min_identity_with_micro = summary_chars.min(10);
+        if max_chars >= micro_suffix.chars().count() + min_identity_with_micro {
+            let budget = max_chars - micro_suffix.chars().count();
+            return (truncate_name(summary, budget), Some(micro_suffix));
+        }
+
+        return (truncate_name(summary, max_chars), None);
+    }
+
+    if let Some(only_id) = provider_ids.first()
+        && only_id != provider_type.as_str()
+    {
+        let id_suffix = format!(" · {only_id}");
+        if summary_chars + id_suffix.chars().count() <= max_chars {
+            return (summary.to_string(), Some(id_suffix));
+        }
+    }
+
+    (truncate_name(summary, max_chars), None)
+}
+
+fn render_oauth_accounts_card(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    oauth_rows: &[DashboardOAuthAccountRow<'_>],
+) {
+    if area.height < 3 || oauth_rows.is_empty() {
+        return;
+    }
+
+    let content_area = widgets::render_content_frame(f, area, app, "OAuth Accounts");
+    let label_prefix_width = 14usize; // "   " (3) + {:<10} (10) + " " (1)
+    let max_value_chars = (content_area.width as usize).saturating_sub(label_prefix_width);
+    let max_rows = content_area.height as usize;
+
+    let lines: Vec<Line> = oauth_rows
+        .iter()
+        .take(max_rows)
+        .map(|row| {
+            let label = oauth_type_short_label(row.provider_type);
+            let (summary_text, suffix) = format_dashboard_oauth_account_parts(
+                row.provider_type,
+                row.summary,
+                &row.provider_ids,
+                max_value_chars,
+            );
+            let mut spans = vec![
+                Span::styled(
+                    format!("   {:<10}", label),
+                    Style::default().fg(theme::FG_DIM),
+                ),
+                Span::styled(format!(" {summary_text}"), oauth_summary_style(row.summary)),
+            ];
+            if let Some(suffix) = suffix {
+                spans.push(Span::styled(suffix, Style::default().fg(theme::FG_DIM)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+
+    f.render_widget(Paragraph::new(lines), content_area);
 }
 
 fn render_rate_limit_card(f: &mut Frame, app: &App, area: Rect) {
@@ -774,5 +943,199 @@ mod tests {
             preferred_observability_summary(&metrics).continuation_saved_bytes,
             2048
         );
+    }
+
+    fn render_buffer_text(app: &App, width: u16, height: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| super::super::super::ui::render(frame, app))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn test_provider(provider_type: ProviderType) -> aisub2api_config::settings::ProviderConfig {
+        aisub2api_config::settings::ProviderConfig {
+            api_key: if provider_type.needs_api_key() {
+                "sk-fixture".into()
+            } else {
+                String::new()
+            },
+            base_url: provider_type.default_base_url().to_string(),
+            proxy: String::new(),
+            provider_type: Some(provider_type),
+            copilot: None,
+            chatgpt: None,
+            runtime: Default::default(),
+            reasoning_markers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn dashboard_keeps_non_oauth_layout_unchanged() {
+        let mut settings = aisub2api_config::Settings::default();
+        settings.providers.clear();
+        settings
+            .providers
+            .insert("openai".into(), test_provider(ProviderType::OpenAI));
+        let app = App::new(settings);
+
+        for (width, height) in [(120, 32), (80, 24)] {
+            let content = render_buffer_text(&app, width, height);
+            assert!(!content.contains("OAuth Accounts"), "{width}x{height}");
+            assert!(content.contains("Overview"), "{width}x{height}");
+            assert!(content.contains("Live Metrics"), "{width}x{height}");
+            assert!(content.contains("Server"), "{width}x{height}");
+            assert!(content.contains("Rate Limits"), "{width}x{height}");
+            assert!(
+                content.contains("ChatGPT / Codex Quota"),
+                "{width}x{height}"
+            );
+            if height >= 30 {
+                assert!(content.contains("Usage Overview"), "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_renders_oauth_accounts_and_shared_indicator_without_hiding_cards() {
+        use super::super::super::app::CachedOAuthAccount;
+
+        let mut settings = aisub2api_config::Settings::default();
+        settings.providers.clear();
+        settings
+            .providers
+            .insert("chatgpt".into(), test_provider(ProviderType::ChatGPT));
+        settings
+            .providers
+            .insert("chatgpt-work".into(), test_provider(ProviderType::ChatGPT));
+        settings
+            .providers
+            .insert("copilot".into(), test_provider(ProviderType::Copilot));
+        settings
+            .providers
+            .insert("openai".into(), test_provider(ProviderType::OpenAI));
+
+        let mut app = App::new(settings);
+        app.oauth_accounts = vec![
+            CachedOAuthAccount {
+                provider_type: ProviderType::ChatGPT,
+                summary: "alice@example.com".into(),
+            },
+            CachedOAuthAccount {
+                provider_type: ProviderType::Copilot,
+                summary: "not signed in".into(),
+            },
+        ];
+
+        for (width, height) in [(120, 32), (80, 24)] {
+            let content = render_buffer_text(&app, width, height);
+            assert!(content.contains("OAuth Accounts"), "{width}x{height}");
+            assert!(content.contains("alice@example.com"), "{width}x{height}");
+            assert!(content.contains("shared (2"), "{width}x{height}");
+            assert!(content.contains("Copilot"), "{width}x{height}");
+            assert!(content.contains("not signed in"), "{width}x{height}");
+            assert!(content.contains("Overview"), "{width}x{height}");
+            assert!(content.contains("Live Metrics"), "{width}x{height}");
+            assert!(content.contains("Server"), "{width}x{height}");
+            assert!(content.contains("Listen"), "{width}x{height}");
+            assert!(content.contains("Auth Token"), "{width}x{height}");
+            assert!(content.contains("Admin Token"), "{width}x{height}");
+            assert!(content.contains("Rate Limits"), "{width}x{height}");
+            assert!(content.contains("Concurrency"), "{width}x{height}");
+            assert!(
+                content.contains("ChatGPT / Codex Quota"),
+                "{width}x{height}"
+            );
+            if width >= 120 {
+                assert!(
+                    content.contains("chatgpt, chatgpt-work"),
+                    "{width}x{height}"
+                );
+                assert!(content.contains("Usage Overview"), "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_oauth_formatter_handles_custom_id_and_narrow_shared_width() {
+        let (summary, suffix) = format_dashboard_oauth_account_parts(
+            &ProviderType::ChatGPT,
+            "alice@example.com",
+            &["work-codex".into()],
+            40,
+        );
+        assert_eq!(summary, "alice@example.com");
+        assert_eq!(suffix.as_deref(), Some(" · work-codex"));
+
+        let shared = ["chatgpt".to_string(), "chatgpt-work".to_string()];
+
+        let (summary, suffix) = format_dashboard_oauth_account_parts(
+            &ProviderType::ChatGPT,
+            "very-long-account-name@example.com",
+            &shared,
+            36,
+        );
+        assert_eq!(summary, "very-long-account-name…");
+        assert_eq!(suffix.as_deref(), Some(" · shared (2)"));
+        assert!(summary.chars().count() + suffix.unwrap().chars().count() <= 36);
+
+        let (summary, suffix) = format_dashboard_oauth_account_parts(
+            &ProviderType::ChatGPT,
+            "very-long-account-name@example.com",
+            &shared,
+            24,
+        );
+        assert_eq!(summary, "very-long-account-…");
+        assert_eq!(suffix.as_deref(), Some(" (x2)"));
+        assert!(summary.chars().count() + suffix.unwrap().chars().count() <= 24);
+
+        let (summary, suffix) = format_dashboard_oauth_account_parts(
+            &ProviderType::ChatGPT,
+            "very-long-account-name@example.com",
+            &shared,
+            14,
+        );
+        assert_eq!(summary, "very-long-acc…");
+        assert_eq!(suffix, None);
+
+        let (summary, suffix) = format_dashboard_oauth_account_parts(
+            &ProviderType::Copilot,
+            "octocat",
+            &["copilot".into(), "copilot-work".into()],
+            26,
+        );
+        assert_eq!(summary, "octocat");
+        assert_eq!(suffix.as_deref(), Some(" · shared (2)"));
+    }
+
+    #[test]
+    fn dashboard_80x24_preserves_long_account_prefix_ahead_of_shared_suffix() {
+        use super::super::super::app::CachedOAuthAccount;
+
+        let mut settings = aisub2api_config::Settings::default();
+        settings.providers.clear();
+        for id in ["chatgpt", "chatgpt-work", "chatgpt-extra"] {
+            settings
+                .providers
+                .insert(id.into(), test_provider(ProviderType::ChatGPT));
+        }
+
+        let mut app = App::new(settings);
+        app.oauth_accounts.push(CachedOAuthAccount {
+            provider_type: ProviderType::ChatGPT,
+            summary: "engineering-team-prod@example.com".into(),
+        });
+
+        let content = render_buffer_text(&app, 80, 24);
+        assert!(content.contains("OAuth Accounts"));
+        assert!(content.contains("ChatGPT    engineering-team-pro… · shared (3 configs)"));
     }
 }

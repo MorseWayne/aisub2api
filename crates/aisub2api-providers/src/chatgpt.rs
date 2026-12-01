@@ -6857,6 +6857,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account".to_string()),
+            email: None,
         };
         let body = json!({
             "model": "gpt-5.6-luna",
@@ -7035,6 +7036,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account".to_string()),
+            email: None,
         };
         let body = json!({
             "model": "gpt-5.3-codex",
@@ -7158,6 +7160,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account".to_string()),
+            email: None,
         };
         let body = json!({
             "model": "gpt-5.3-codex",
@@ -8614,6 +8617,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account".to_string()),
+            email: None,
         };
         let mut body = json!({
             "model": "gpt-5.3-codex",
@@ -8872,6 +8876,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account".to_string()),
+            email: None,
         }
     }
 

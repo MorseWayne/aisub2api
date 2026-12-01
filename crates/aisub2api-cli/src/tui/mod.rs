@@ -32,16 +32,18 @@ use aisub2api_config::settings::{
     ModelConfig, ModelReasoningEffort, ProviderConfig, ProviderType,
 };
 use app::{
-    App, ConfirmAction, ConfirmKind, ConfirmOverlay, EditableSection, ErrorDiagnostics,
-    FetchResult, Focus, InputAction, InputOverlay, LiveMetrics, LiveModelMetrics, LoadingOverlay,
-    ModelCapability, NavItem, OAuthOverlay, OAuthResult, OAuthStep, ObservabilityMetrics,
-    ObservabilitySummary, Overlay, PickerAction, PickerOverlay, ProviderCheckOk,
-    ProviderCheckResult, ProviderCheckStatus, ProviderField, ProviderFocus, StoredMetrics, Toast,
+    App, CachedOAuthAccount, ConfirmAction, ConfirmKind, ConfirmOverlay, DetailOverlay,
+    EditableSection, ErrorDiagnostics, FetchResult, Focus, InputAction, InputOverlay, LiveMetrics,
+    LiveModelMetrics, LoadingOverlay, ModelCapability, NavItem, OAuthOverlay, OAuthResult,
+    OAuthStep, ObservabilityMetrics, ObservabilitySummary, Overlay, PickerAction, PickerOverlay,
+    ProviderCheckOk, ProviderCheckResult, ProviderCheckStatus, ProviderField, ProviderFocus,
+    StoredMetrics, Toast,
 };
 use tracing::{error, info};
 
 const TICK_RATE: Duration = Duration::from_millis(200);
 const METRICS_FETCH_INTERVAL: Duration = Duration::from_secs(5);
+const OAUTH_ACCOUNTS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const CUSTOM_MODEL_ITEM: &str = "Custom model...";
 
 pub fn run() -> anyhow::Result<()> {
@@ -86,6 +88,7 @@ where
     <B as Backend>::Error: Send + Sync + 'static,
 {
     let mut app = App::new(settings);
+    refresh_oauth_accounts(&mut app, Instant::now());
     let mut last_tick = Instant::now();
 
     loop {
@@ -151,7 +154,10 @@ fn on_tick(app: &mut App) {
         oauth.spinner_tick = app.tick;
     }
     // Periodically fetch metrics from the running server.
-    fetch_live_metrics(app, Instant::now());
+    let now = Instant::now();
+    fetch_live_metrics(app, now);
+    // Periodically refresh cached local OAuth account summaries (never during render).
+    refresh_oauth_accounts_if_due(app, now);
     // Poll OAuth results
     poll_oauth(app);
     // Poll provider connectivity/auth checks
@@ -414,6 +420,9 @@ fn handle_providers_key(app: &mut App, code: KeyCode) {
             KeyCode::Char('t') => {
                 check_selected_provider(app);
             }
+            KeyCode::Char('i') => {
+                open_oauth_account_detail(app);
+            }
             KeyCode::Esc => {
                 app.focus = Focus::Nav;
             }
@@ -457,6 +466,9 @@ fn handle_providers_key(app: &mut App, code: KeyCode) {
             KeyCode::Char('t') => {
                 check_selected_provider(app);
             }
+            KeyCode::Char('i') => {
+                open_oauth_account_detail(app);
+            }
             KeyCode::Char('q') => {
                 request_quit(app);
             }
@@ -467,6 +479,20 @@ fn handle_providers_key(app: &mut App, code: KeyCode) {
             _ => {}
         },
     }
+}
+
+fn open_oauth_account_detail(app: &mut App) {
+    let Some((provider_id, provider_type, account)) = app.selected_provider_oauth_account() else {
+        return;
+    };
+    let shared_ids = app.provider_ids_for_type(&provider_type);
+    app.overlay = Some(Overlay::Detail(DetailOverlay::new(
+        provider_id,
+        provider_type,
+        account,
+        shared_ids,
+    )));
+    app.focus = Focus::Overlay;
 }
 
 fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
@@ -493,6 +519,8 @@ fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
                             ConfirmAction::DeleteProvider(id) => {
                                 app.settings.providers.remove(&id);
                                 app.provider_statuses.remove(&id);
+                                app.prune_oauth_accounts();
+                                app.last_oauth_accounts_refresh_at = None;
                                 app.mark_dirty();
                                 app.clamp_content_idx();
                                 app.show_toast(Toast::success(format!(
@@ -696,6 +724,7 @@ fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
                             if !replaced && is_chatgpt {
                                 app.settings.model.apply_chatgpt_56_defaults(&id);
                             }
+                            app.last_oauth_accounts_refresh_at = None;
                             app.mark_dirty();
                             app.content_idx = app
                                 .settings
@@ -735,6 +764,31 @@ fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
             }
         }
         Overlay::OAuth(_) => {}
+        Overlay::Detail(detail) => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                detail.scroll_up(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                detail.scroll_down(1);
+            }
+            KeyCode::PageUp => {
+                detail.scroll_up(5);
+            }
+            KeyCode::PageDown => {
+                detail.scroll_down(5);
+            }
+            KeyCode::Home => {
+                detail.scroll_to_top();
+            }
+            KeyCode::End => {
+                detail.scroll_to_bottom();
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('q') => {
+                app.overlay = None;
+                app.focus = Focus::Content;
+            }
+            _ => {}
+        },
         Overlay::Help => {
             if key.code == KeyCode::Esc || key.code == KeyCode::Char('?') {
                 app.overlay = None;
@@ -1652,6 +1706,8 @@ fn rename_provider(app: &mut App, old_id: &str, new_id: &str) -> bool {
     if let Some(status) = app.provider_statuses.remove(old_id) {
         app.provider_statuses.insert(new_id.to_string(), status);
     }
+    app.prune_oauth_accounts();
+    app.last_oauth_accounts_refresh_at = None;
     rewrite_model_provider_prefixes(&mut app.settings.model, old_id, new_id);
     app.content_idx = app
         .settings
@@ -2027,6 +2083,17 @@ fn build_tui_oauth_http_client(
 
 /// Poll OAuth background thread results and update overlay state.
 fn poll_oauth(app: &mut App) {
+    poll_oauth_with(
+        app,
+        Instant::now(),
+        aisub2api_providers::account::cached_account,
+    );
+}
+
+fn poll_oauth_with<F>(app: &mut App, now: Instant, lookup: F)
+where
+    F: FnMut(ProviderType) -> Option<String>,
+{
     if let Some(ref rx) = app.oauth_rx {
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -2064,6 +2131,7 @@ fn poll_oauth(app: &mut App) {
                 app.focus = Focus::Content;
                 app.oauth_pending_id = None;
                 app.oauth_device_info = None;
+                refresh_oauth_accounts_with(app, now, lookup);
                 app.show_toast(Toast::success(format!(
                     "{provider_id} authenticated successfully"
                 )));
@@ -2080,6 +2148,17 @@ fn poll_oauth(app: &mut App) {
 }
 
 fn poll_provider_check(app: &mut App) {
+    poll_provider_check_with(
+        app,
+        Instant::now(),
+        aisub2api_providers::account::cached_account,
+    );
+}
+
+fn poll_provider_check_with<F>(app: &mut App, now: Instant, lookup: F)
+where
+    F: FnMut(ProviderType) -> Option<String>,
+{
     let Some(ref rx) = app.provider_check_rx else {
         return;
     };
@@ -2095,6 +2174,7 @@ fn poll_provider_check(app: &mut App) {
     };
 
     app.provider_check_rx = None;
+    let checked_provider_id = result.provider_id.clone();
     match result.result {
         Ok(ok) => {
             app.provider_statuses.insert(
@@ -2116,6 +2196,14 @@ fn poll_provider_check(app: &mut App) {
                 result.provider_id, err
             )));
         }
+    }
+    let is_oauth = app
+        .settings
+        .providers
+        .get(&checked_provider_id)
+        .is_some_and(|cfg| cfg.uses_oauth(&checked_provider_id));
+    if is_oauth {
+        refresh_oauth_accounts_with(app, now, lookup);
     }
 }
 
@@ -2658,6 +2746,59 @@ fn live_metrics_fetch_due(last_fetch_at: Option<Instant>, now: Instant) -> bool 
     last_fetch_at
         .map(|last| now.saturating_duration_since(last) >= METRICS_FETCH_INTERVAL)
         .unwrap_or(true)
+}
+
+fn oauth_accounts_refresh_due(last_refresh_at: Option<Instant>, now: Instant) -> bool {
+    last_refresh_at
+        .map(|last| now.saturating_duration_since(last) >= OAUTH_ACCOUNTS_REFRESH_INTERVAL)
+        .unwrap_or(true)
+}
+
+fn refresh_oauth_accounts(app: &mut App, now: Instant) {
+    refresh_oauth_accounts_with(app, now, aisub2api_providers::account::cached_account);
+}
+
+fn refresh_oauth_accounts_if_due(app: &mut App, now: Instant) {
+    refresh_oauth_accounts_if_due_with(app, now, aisub2api_providers::account::cached_account);
+}
+
+fn refresh_oauth_accounts_if_due_with<F>(app: &mut App, now: Instant, lookup: F)
+where
+    F: FnMut(ProviderType) -> Option<String>,
+{
+    if oauth_accounts_refresh_due(app.last_oauth_accounts_refresh_at, now) {
+        refresh_oauth_accounts_with(app, now, lookup);
+    }
+}
+
+fn refresh_oauth_accounts_with<F>(app: &mut App, now: Instant, mut lookup: F)
+where
+    F: FnMut(ProviderType) -> Option<String>,
+{
+    let mut provider_types: Vec<ProviderType> = Vec::new();
+    for (id, cfg) in &app.settings.providers {
+        let pt = cfg.resolve_type(id);
+        if !provider_types.contains(&pt) {
+            provider_types.push(pt);
+        }
+    }
+    provider_types.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    let mut accounts = Vec::new();
+    for pt in provider_types {
+        if let Some(summary) = lookup(pt.clone()) {
+            let summary = summary.trim();
+            if !summary.is_empty() {
+                accounts.push(CachedOAuthAccount {
+                    provider_type: pt,
+                    summary: summary.to_string(),
+                });
+            }
+        }
+    }
+
+    app.oauth_accounts = accounts;
+    app.last_oauth_accounts_refresh_at = Some(now);
 }
 
 /// Kick off a throttled background thread to fetch live metrics (non-blocking).
@@ -4307,5 +4448,472 @@ mod tests {
 
         assert_eq!(app.settings.server.port, original_port);
         assert!(!app.dirty);
+    }
+
+    fn test_provider_config(provider_type: ProviderType) -> ProviderConfig {
+        ProviderConfig {
+            api_key: if provider_type.needs_api_key() {
+                "sk-fixture".into()
+            } else {
+                String::new()
+            },
+            base_url: provider_type.default_base_url().to_string(),
+            proxy: String::new(),
+            provider_type: Some(provider_type.clone()),
+            copilot: (provider_type == ProviderType::Copilot).then(CopilotProviderConfig::default),
+            chatgpt: (provider_type == ProviderType::ChatGPT).then(ChatGptProviderConfig::default),
+            runtime: Default::default(),
+            reasoning_markers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn oauth_accounts_refresh_respects_interval_and_deduplicates_provider_types() {
+        let mut settings = Settings::default();
+        settings.providers.clear();
+        settings.providers.insert(
+            "chatgpt".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+        settings.providers.insert(
+            "chatgpt-work".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+        settings.providers.insert(
+            "copilot".into(),
+            test_provider_config(ProviderType::Copilot),
+        );
+        settings
+            .providers
+            .insert("openai".into(), test_provider_config(ProviderType::OpenAI));
+
+        let mut app = App::new(settings);
+        assert!(app.oauth_accounts.is_empty());
+        assert!(app.last_oauth_accounts_refresh_at.is_none());
+
+        let now = Instant::now();
+        assert!(oauth_accounts_refresh_due(None, now));
+        assert!(!oauth_accounts_refresh_due(
+            Some(now - OAUTH_ACCOUNTS_REFRESH_INTERVAL + Duration::from_millis(1)),
+            now
+        ));
+        assert!(oauth_accounts_refresh_due(
+            Some(now - OAUTH_ACCOUNTS_REFRESH_INTERVAL),
+            now
+        ));
+
+        let mut queried = Vec::new();
+        refresh_oauth_accounts_if_due_with(&mut app, now, |pt| {
+            queried.push(pt.clone());
+            match pt {
+                ProviderType::ChatGPT => Some("alice@example.com".into()),
+                ProviderType::Copilot => Some("not signed in".into()),
+                _ => None,
+            }
+        });
+
+        assert_eq!(
+            queried
+                .iter()
+                .filter(|pt| **pt == ProviderType::ChatGPT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::Copilot),
+            Some("not signed in")
+        );
+        assert_eq!(app.cached_oauth_account(&ProviderType::OpenAI), None);
+        assert_eq!(
+            app.provider_ids_for_type(&ProviderType::ChatGPT),
+            vec!["chatgpt".to_string(), "chatgpt-work".to_string()]
+        );
+
+        let mut calls_before_due = 0usize;
+        refresh_oauth_accounts_if_due_with(&mut app, now + Duration::from_secs(1), |_| {
+            calls_before_due += 1;
+            Some("stale-change".into())
+        });
+        assert_eq!(calls_before_due, 0);
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("alice@example.com")
+        );
+
+        let mut calls_after_due = 0usize;
+        refresh_oauth_accounts_if_due_with(&mut app, now + OAUTH_ACCOUNTS_REFRESH_INTERVAL, |pt| {
+            calls_after_due += 1;
+            match pt {
+                ProviderType::ChatGPT => Some("bob@example.com".into()),
+                ProviderType::Copilot => Some("octocat".into()),
+                _ => None,
+            }
+        });
+        assert_eq!(calls_after_due, 3);
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("bob@example.com")
+        );
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::Copilot),
+            Some("octocat")
+        );
+    }
+
+    #[test]
+    fn oauth_login_completion_immediately_refreshes_cached_account() {
+        let mut settings = Settings::default();
+        settings.providers.clear();
+        settings.providers.insert(
+            "chatgpt".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+
+        let mut app = App::new(settings);
+        let t0 = Instant::now();
+        refresh_oauth_accounts_with(&mut app, t0, |pt| match pt {
+            ProviderType::ChatGPT => Some("not signed in".into()),
+            _ => None,
+        });
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("not signed in")
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(OAuthResult::Token("fixture-token".into())).unwrap();
+        app.oauth_rx = Some(rx);
+        app.oauth_pending_id = Some("chatgpt".into());
+        app.overlay = Some(Overlay::OAuth(OAuthOverlay {
+            provider_id: "chatgpt".into(),
+            step: OAuthStep::Polling,
+            spinner_tick: 0,
+        }));
+        app.focus = Focus::Overlay;
+
+        poll_oauth_with(&mut app, t0 + Duration::from_millis(200), |pt| match pt {
+            ProviderType::ChatGPT => Some("alice@example.com".into()),
+            _ => None,
+        });
+
+        assert!(app.overlay.is_none());
+        assert!(app.oauth_pending_id.is_none());
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("alice@example.com")
+        );
+    }
+
+    #[test]
+    fn provider_check_completion_updates_check_status_and_refreshes_oauth_account() {
+        let mut settings = Settings::default();
+        settings.providers.clear();
+        settings.providers.insert(
+            "chatgpt".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+
+        let mut app = App::new(settings);
+        let t0 = Instant::now();
+        refresh_oauth_accounts_with(&mut app, t0, |pt| match pt {
+            ProviderType::ChatGPT => Some("identity unknown".into()),
+            _ => None,
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ProviderCheckResult {
+            provider_id: "chatgpt".into(),
+            result: Ok(ProviderCheckOk {
+                message: "OK, 5 models available".into(),
+            }),
+        })
+        .unwrap();
+        app.provider_check_rx = Some(rx);
+
+        poll_provider_check_with(&mut app, t0 + Duration::from_millis(500), |pt| match pt {
+            ProviderType::ChatGPT => Some("alice@example.com".into()),
+            _ => None,
+        });
+
+        assert!(matches!(
+            app.provider_statuses.get("chatgpt"),
+            Some(ProviderCheckStatus::Ok(message)) if message == "OK, 5 models available"
+        ));
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("alice@example.com")
+        );
+    }
+
+    #[test]
+    fn deleting_last_oauth_provider_prunes_cached_account() {
+        let mut settings = Settings::default();
+        settings.providers.clear();
+        settings.providers.insert(
+            "chatgpt".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+        settings.providers.insert(
+            "chatgpt-work".into(),
+            test_provider_config(ProviderType::ChatGPT),
+        );
+
+        let mut app = App::new(settings);
+        app.oauth_accounts.push(CachedOAuthAccount {
+            provider_type: ProviderType::ChatGPT,
+            summary: "alice@example.com".into(),
+        });
+        app.last_oauth_accounts_refresh_at = Some(Instant::now());
+
+        app.overlay = Some(Overlay::Confirm(ConfirmOverlay {
+            title: "Delete Provider".into(),
+            message: "Delete?".into(),
+            kind: ConfirmKind::YesNo {
+                on_yes: ConfirmAction::DeleteProvider("chatgpt".into()),
+            },
+        }));
+        handle_overlay_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            app.cached_oauth_account(&ProviderType::ChatGPT),
+            Some("alice@example.com")
+        );
+        assert!(app.last_oauth_accounts_refresh_at.is_none());
+
+        app.overlay = Some(Overlay::Confirm(ConfirmOverlay {
+            title: "Delete Provider".into(),
+            message: "Delete?".into(),
+            kind: ConfirmKind::YesNo {
+                on_yes: ConfirmAction::DeleteProvider("chatgpt-work".into()),
+            },
+        }));
+        handle_overlay_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(app.cached_oauth_account(&ProviderType::ChatGPT), None);
+    }
+
+    fn render_screen_lines(app: &App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let stride = usize::from(width);
+        (0..usize::from(height))
+            .map(|y| {
+                buf.content[y * stride..(y + 1) * stride]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn detail_overlay_body_lines(lines: &[String]) -> Vec<String> {
+        let header_idx = lines
+            .iter()
+            .position(|line| line.contains(" OAuth Account · "))
+            .expect("expected OAuth Account overlay header");
+        let header = &lines[header_idx];
+        let header_chars: Vec<char> = header.chars().collect();
+        let title_byte = header.find(" OAuth Account · ").unwrap();
+        let title_pos = header[..title_byte].chars().count();
+        let left_col = (0..title_pos)
+            .rev()
+            .find(|&i| header_chars[i] == '╭')
+            .expect("expected overlay top-left border");
+        let right_col = (title_pos..header_chars.len())
+            .find(|&i| header_chars[i] == '╮')
+            .expect("expected overlay top-right border");
+
+        let mut inner = Vec::new();
+        for line in &lines[header_idx + 1..] {
+            let chars: Vec<char> = line.chars().collect();
+            if chars.get(left_col) == Some(&'╰') {
+                break;
+            }
+            if chars.get(left_col) == Some(&'│') && chars.get(right_col) == Some(&'│') {
+                inner.push(chars[left_col + 1..right_col].iter().collect());
+            }
+        }
+        // Drop the 1-line footer inside the overlay.
+        assert!(inner.len() >= 2, "expected overlay body + footer");
+        inner.pop();
+        inner
+    }
+
+    #[test]
+    fn oauth_account_detail_overlay_scrolls_extreme_value_and_preserves_navigation() {
+        let extreme_account = format!(
+            "acct_{}@very-long-subdomain.enterprise.example.com",
+            (0..40)
+                .map(|i| format!("{i:02}-abcdefghijkl"))
+                .collect::<Vec<_>>()
+                .join("-")
+        );
+
+        let mut settings = Settings::default();
+        settings.providers.clear();
+        for id in ["chatgpt", "chatgpt-work", "chatgpt-extra"] {
+            settings
+                .providers
+                .insert(id.into(), test_provider_config(ProviderType::ChatGPT));
+        }
+        settings
+            .providers
+            .insert("openai".into(), test_provider_config(ProviderType::OpenAI));
+
+        let mut app = App::new(settings);
+        let chatgpt_idx = app
+            .settings
+            .providers
+            .keys()
+            .position(|id| id == "chatgpt")
+            .unwrap();
+        let openai_idx = app
+            .settings
+            .providers
+            .keys()
+            .position(|id| id == "openai")
+            .unwrap();
+        app.nav = NavItem::Providers;
+        app.focus = Focus::Content;
+        app.provider_focus = ProviderFocus::Detail;
+        app.content_idx = chatgpt_idx;
+        app.detail_idx = 3; // Base URL
+        app.oauth_accounts.push(CachedOAuthAccount {
+            provider_type: ProviderType::ChatGPT,
+            summary: extreme_account.clone(),
+        });
+
+        for (width, height) in [(80, 24), (60, 14)] {
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            );
+            assert!(matches!(app.overlay, Some(Overlay::Detail(_))));
+            assert_eq!(app.focus, Focus::Overlay);
+            assert_eq!(app.provider_focus, ProviderFocus::Detail);
+            assert_eq!(app.detail_idx, 3);
+
+            let first_frame = render_screen_lines(&app, width, height);
+            let mut all_lines = detail_overlay_body_lines(&first_frame);
+            let max_scroll = match app.overlay.as_ref() {
+                Some(Overlay::Detail(detail)) => detail.max_scroll.get().unwrap(),
+                _ => panic!("expected Detail overlay"),
+            };
+            assert!(max_scroll > 0, "expected scrolling at {width}x{height}");
+
+            for _ in 0..max_scroll {
+                handle_key(
+                    &mut app,
+                    event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                );
+                let frame = render_screen_lines(&app, width, height);
+                let body = detail_overlay_body_lines(&frame);
+                all_lines.push(body.last().unwrap().clone());
+            }
+
+            let account_header = all_lines
+                .iter()
+                .position(|line| line.trim() == "Account")
+                .expect("expected Account heading");
+            let reconstructed_account: String = all_lines[account_header + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert_eq!(reconstructed_account, extreme_account, "{width}x{height}");
+
+            let shared_header = all_lines
+                .iter()
+                .position(|line| line.trim() == "Shared by 3 ChatGPT configs")
+                .expect("expected Shared by heading");
+            let reconstructed_shared: String = all_lines[shared_header + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert_eq!(
+                reconstructed_shared, "chatgpt, chatgpt-extra, chatgpt-work",
+                "{width}x{height}"
+            );
+
+            // Verify Home/End/PageUp/PageDown and Esc restore exact detail navigation state.
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            );
+            assert!(matches!(
+                app.overlay.as_ref(),
+                Some(Overlay::Detail(detail)) if detail.scroll == 0
+            ));
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            );
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            );
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            );
+            assert!(matches!(
+                app.overlay.as_ref(),
+                Some(Overlay::Detail(detail)) if detail.scroll == max_scroll
+            ));
+            handle_key(
+                &mut app,
+                event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            );
+            assert!(app.overlay.is_none());
+            assert_eq!(app.focus, Focus::Content);
+            assert_eq!(app.provider_focus, ProviderFocus::Detail);
+            assert_eq!(app.detail_idx, 3);
+        }
+
+        // Existing detail & list navigation continues to work normally.
+        handle_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        assert_eq!(app.detail_idx, 4);
+        handle_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        );
+        assert_eq!(app.provider_focus, ProviderFocus::List);
+
+        // Opening and closing from List keeps ProviderFocus::List.
+        handle_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
+        assert!(matches!(app.overlay, Some(Overlay::Detail(_))));
+        handle_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert!(app.overlay.is_none());
+        assert_eq!(app.focus, Focus::Content);
+        assert_eq!(app.provider_focus, ProviderFocus::List);
+
+        // Non-OAuth provider ignores `i`.
+        app.content_idx = openai_idx;
+        handle_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
+        assert!(app.overlay.is_none());
+        assert_eq!(app.focus, Focus::Content);
     }
 }

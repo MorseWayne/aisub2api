@@ -1,15 +1,17 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
+use crate::account::{contains_credential, read_record, write_private_file};
 use crate::http::{fmt_reqwest_err, read_upstream_response_json, read_upstream_response_text};
 use crate::provider::ProviderError;
 
@@ -18,6 +20,51 @@ const GITHUB_SCOPES: &str = "read:user";
 const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const COPILOT_TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
+const GITHUB_USER_URL: &str = "https://api.github.com/user";
+const IDENTITY_FILE: &str = "github_identity.json";
+
+#[derive(Deserialize)]
+struct GitHubUser {
+    login: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CachedGitHubIdentity {
+    // Bind the sidecar to the plaintext legacy token file, including when an
+    // older executable replaces that file without knowing about the sidecar.
+    token_sha256: String,
+    login: String,
+}
+
+fn github_identity(token: &str, login: String) -> Option<CachedGitHubIdentity> {
+    // Fail closed on terminal controls, whitespace, credential-shaped strings,
+    // and unbounded display values. Never fall back to displaying the token.
+    if !(1..=39).contains(&login.len()) || contains_credential(&login, &[token]) {
+        return None;
+    }
+    // GitHub.com Enterprise Managed Users append _<3–8 alphanumeric shortcode>.
+    let name = match login.split_once('_') {
+        Some((name, code))
+            if (3..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            name
+        }
+        Some(_) => return None,
+        None => &login,
+    };
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || name.contains("--")
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(CachedGitHubIdentity {
+        token_sha256: format!("{:x}", Sha256::digest(token.as_bytes())),
+        login,
+    })
+}
 
 const POLL_INTERVAL_SECS: u64 = 5;
 const MAX_POLL_ATTEMPTS: u32 = 60;
@@ -111,7 +158,23 @@ impl CopilotAuth {
         Ok(auth)
     }
 
-    fn token_dir() -> PathBuf {
+    pub(crate) fn cached_account_in(dir: &Path) -> io::Result<Option<String>> {
+        let token = read_record(&Self::github_token_path(dir), 64 * 1024)?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // A missing/invalid sidecar is an unknown identity, not a missing grant.
+        let identity: Option<CachedGitHubIdentity> = read_record(&dir.join(IDENTITY_FILE), 1024)
+            .ok()
+            .and_then(|body| serde_json::from_str(&body).ok());
+        Ok(identity.and_then(|cached| {
+            let validated = github_identity(token, cached.login)?;
+            (cached.token_sha256 == validated.token_sha256).then(|| format!("@{}", validated.login))
+        }))
+    }
+
+    pub(crate) fn token_dir() -> PathBuf {
         aisub2api_config::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("copilot")
@@ -129,16 +192,54 @@ impl CopilotAuth {
             .filter(|s| !s.is_empty())
     }
 
-    fn save_github_token(&self, token: &str) {
-        let path = Self::github_token_path(&self.token_dir);
-        if let Err(e) = fs::write(&path, token) {
-            error!("Failed to save GitHub token: {e}");
-        }
-        // Set restrictive permissions
-        #[cfg(unix)]
+    async fn store_github_grant(&self, token: &str, user_url: &str) {
+        let identity_path = self.token_dir.join(IDENTITY_FILE);
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let mut current = self.github_token.write().await;
+            if current.as_deref() != Some(token) {
+                self.copilot_token.write().await.take();
+            }
+            *current = Some(token.to_string());
+            let _ = fs::remove_file(&identity_path);
+            if let Err(e) = write_private_file(&Self::github_token_path(&self.token_dir), token) {
+                error!("Failed to save GitHub token: {e}");
+                return;
+            }
+        }
+
+        // The grant is already usable. Make exactly one short, optional profile
+        // request during login, not on provider startup, token refresh or UI read.
+        let Ok(response) = self
+            .http_client
+            .get(user_url)
+            .bearer_auth(token)
+            .header("User-Agent", "aisub2api")
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !response.status().is_success() {
+            return;
+        }
+        let Ok(user) = read_upstream_response_json::<GitHubUser>(
+            response,
+            self.max_response_body_bytes.min(32 * 1024),
+            "invalid GitHub profile",
+        )
+        .await
+        else {
+            return;
+        };
+        let Some(identity) = github_identity(token, user.login) else {
+            return;
+        };
+        if Self::load_github_token(&self.token_dir).as_deref() == Some(token)
+            && let Ok(body) = serde_json::to_string(&identity)
+        {
+            let _ = write_private_file(&identity_path, &body);
         }
     }
 
@@ -291,9 +392,8 @@ impl CopilotAuth {
 
             match parsed {
                 AccessTokenResponse::Success { access_token, .. } => {
-                    let mut token = self.github_token.write().await;
-                    *token = Some(access_token.clone());
-                    self.save_github_token(&access_token);
+                    self.store_github_grant(&access_token, GITHUB_USER_URL)
+                        .await;
                     info!("GitHub OAuth device flow completed successfully");
                     return Ok(access_token);
                 }
@@ -381,6 +481,7 @@ impl CopilotAuth {
                 *token = None;
                 let path = Self::github_token_path(&self.token_dir);
                 let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(self.token_dir.join(IDENTITY_FILE));
                 return Err(ProviderError::Authentication(
                     "GitHub token expired, please re-authenticate".to_string(),
                 ));
@@ -544,6 +645,103 @@ mod tests {
             Some("valid")
         );
         assert_eq!(expired.current_unexpired_copilot_token().await, None);
+    }
+
+    #[tokio::test]
+    async fn login_profile_is_optional_and_bound_to_the_persisted_github_grant() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/user", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"login":"octo-user","email":"private@example.com"}"#,
+                ),
+                ("403 Forbidden", r#"{"message":"not available"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let count = stream.read(&mut buf).await.unwrap();
+                assert!(buf[..count].starts_with(b"GET /user "));
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let mut auth = auth_with_token(None);
+        auth.token_dir = dir.clone();
+        auth.http_client = Client::builder().no_proxy().build().unwrap();
+        auth.store_github_grant("first-fake-secret", &url).await;
+        assert_eq!(
+            CopilotAuth::cached_account_in(&dir).unwrap().as_deref(),
+            Some("@octo-user")
+        );
+        let path = dir.join(IDENTITY_FILE);
+        let metadata = fs::read_to_string(&path).unwrap();
+        assert!(!metadata.contains("first-fake-secret"));
+        assert!(!metadata.contains("private@example.com"));
+        let token_path = CopilotAuth::github_token_path(&dir);
+        assert_eq!(
+            fs::read_to_string(&token_path).unwrap(),
+            "first-fake-secret"
+        );
+        fs::write(&token_path, "legacy-writer-switched-owner").unwrap();
+        assert_eq!(CopilotAuth::cached_account_in(&dir).unwrap(), None);
+
+        auth.store_github_grant("next-grant", &url).await;
+        assert_eq!(
+            auth.github_token.read().await.as_deref(),
+            Some("next-grant")
+        );
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), "next-grant");
+        assert_eq!(CopilotAuth::cached_account_in(&dir).unwrap(), None);
+        assert!(!path.exists());
+        server.await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn github_identity_accepts_enterprise_managed_user_shortcodes() {
+        let login = "octo-engineer_acme42";
+        assert_eq!(
+            github_identity("synthetic-grant", login.into())
+                .unwrap()
+                .login,
+            login
+        );
+        for invalid in [
+            "_acme",
+            "octo_ab",
+            "octo_abcdefghi",
+            "octo_a_b",
+            "octo_a-b",
+            "gho_acme",
+            "sk-test_acme",
+        ] {
+            assert!(github_identity("synthetic-grant", invalid.into()).is_none());
+        }
+    }
+
+    #[test]
+    fn github_identity_rejects_token_echo_and_unsafe_labels() {
+        for login in [
+            "",
+            "fake-token",
+            "ghp_bad",
+            "a\u{1b}[2J",
+            "a\nuser",
+            "octo\u{202e}pwd",
+            "host/path",
+            "-bad",
+        ] {
+            assert!(github_identity("fake-token", login.to_string()).is_none());
+        }
+        assert!(github_identity("fake-token", "x".repeat(40)).is_none());
     }
 
     #[test]

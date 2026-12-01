@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
+use crate::account::{contains_credential, read_record, write_private_file};
 use crate::http::{fmt_reqwest_err, map_upstream_response, read_upstream_response_json};
 use crate::provider::ProviderError;
 
@@ -34,6 +35,9 @@ pub struct ChatGptToken {
     pub expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Display metadata only. Legacy `masked_email` fields are intentionally ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +116,22 @@ impl ChatGptAuth {
         Ok(auth)
     }
 
-    fn token_dir() -> PathBuf {
+    pub(crate) fn cached_account_in(dir: &Path) -> io::Result<Option<String>> {
+        let body = read_record(&Self::token_path(dir), 256 * 1024)?;
+        let token: ChatGptToken = serde_json::from_str(&body)?;
+        let claims = decode_claims(&token.access_token);
+        let credentials = [token.access_token.as_str(), token.refresh_token.as_str()];
+        let claim_id = claims.as_ref().and_then(extract_account_id_from_claims);
+        Ok(token.display_email(claims.as_ref()).or_else(|| {
+            [token.account_id.as_deref(), claim_id.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|id| valid_account_id(id) && !contains_credential(id, &credentials))
+                .map(str::to_owned)
+        }))
+    }
+
+    pub(crate) fn token_dir() -> PathBuf {
         aisub2api_config::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("chatgpt")
@@ -133,7 +152,7 @@ impl ChatGptAuth {
         let path = Self::token_path(&self.token_dir);
         match serde_json::to_string_pretty(token) {
             Ok(body) => {
-                if let Err(e) = write_token_file(&path, &body) {
+                if let Err(e) = write_private_file(&path, &body) {
                     warn!("Failed to save ChatGPT token: {e}");
                 }
             }
@@ -359,7 +378,7 @@ impl ChatGptAuth {
             "invalid ChatGPT token refresh response",
         )
         .await?;
-        let token = token_from_response(data, Some(&current.refresh_token));
+        let token = token_from_response(data, Some(&current));
         self.store_token(token).await;
         Ok(())
     }
@@ -414,37 +433,72 @@ fn chatgpt_auth_needed_error() -> ProviderError {
     ProviderError::Authentication(CHATGPT_AUTH_NEEDED_MESSAGE.to_string())
 }
 
-fn write_token_file(path: &Path, body: &str) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+impl ChatGptToken {
+    fn display_email(&self, access: Option<&Value>) -> Option<String> {
+        let credentials = [self.access_token.as_str(), self.refresh_token.as_str()];
+        self.email
+            .as_deref()
+            .filter(|e| valid_email(e) && !contains_credential(e, &credentials))
+            .or_else(|| email_from_claims(access?, &credentials))
+            .map(str::to_owned)
     }
-
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(body.as_bytes())
 }
 
-fn token_from_response(data: TokenResponse, fallback_refresh: Option<&str>) -> ChatGptToken {
-    let account_id = extract_account_id(&data);
+fn token_from_response(data: TokenResponse, previous_grant: Option<&ChatGptToken>) -> ChatGptToken {
+    let id = data.id_token.as_deref().and_then(decode_claims);
+    let access = decode_claims(&data.access_token);
+    let claims = [id.as_ref(), access.as_ref()].into_iter().flatten();
+    let account_id = claims.clone().find_map(extract_account_id_from_claims);
     let refresh_token = data
         .refresh_token
-        .clone()
-        .or_else(|| fallback_refresh.map(str::to_string))
+        .or_else(|| previous_grant.map(|old| old.refresh_token.clone()))
         .unwrap_or_default();
+    let credentials = [
+        data.access_token.as_str(),
+        refresh_token.as_str(),
+        data.id_token.as_deref().unwrap_or_default(),
+    ];
+    let email = claims
+        .clone()
+        .find_map(|c| email_from_claims(c, &credentials))
+        .map(str::to_owned)
+        .or_else(|| {
+            // A sparse refresh is for this particular grant; a fresh login never
+            // supplies a predecessor. Do not inherit across explicit owner changes,
+            // including a different user in the same ChatGPT workspace.
+            let old = previous_grant?;
+            let prior = decode_claims(&old.access_token);
+            let old_id = old
+                .account_id
+                .clone()
+                .or_else(|| prior.as_ref().and_then(extract_account_id_from_claims));
+            let changed = |a: Option<&str>, b: Option<&str>| a.zip(b).is_some_and(|(a, b)| a != b);
+            for new in claims {
+                if changed(
+                    old_id.as_deref(),
+                    extract_account_id_from_claims(new).as_deref(),
+                ) || ["/sub", "/https:~1~1api.openai.com~1auth/chatgpt_user_id"]
+                    .iter()
+                    .any(|key| {
+                        changed(
+                            prior.as_ref().and_then(|p| p.pointer(key)?.as_str()),
+                            new.pointer(key).and_then(Value::as_str),
+                        )
+                    })
+                {
+                    return None;
+                }
+            }
+            old.display_email(prior.as_ref())
+                .filter(|e| !contains_credential(e, &credentials))
+        });
 
     ChatGptToken {
         access_token: data.access_token,
         refresh_token,
         expires_at: chrono::Utc::now().timestamp() + data.expires_in.unwrap_or(DEFAULT_EXPIRES_IN),
         account_id,
+        email,
     }
 }
 
@@ -455,15 +509,7 @@ fn parse_interval(value: &Value) -> u64 {
         .unwrap_or(5)
 }
 
-fn extract_account_id(tokens: &TokenResponse) -> Option<String> {
-    tokens
-        .id_token
-        .as_deref()
-        .and_then(extract_account_id_from_jwt)
-        .or_else(|| extract_account_id_from_jwt(&tokens.access_token))
-}
-
-fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+pub(super) fn decode_claims(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     let _header = parts.next()?;
     let payload = parts.next()?;
@@ -473,8 +519,48 @@ fn extract_account_id_from_jwt(token: &str) -> Option<String> {
     }
 
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let claims: Value = serde_json::from_slice(&decoded).ok()?;
-    extract_account_id_from_claims(&claims)
+    serde_json::from_slice(&decoded).ok()
+}
+
+fn email_from_claims<'a>(claims: &'a Value, credentials: &[&str]) -> Option<&'a str> {
+    [
+        &claims["email"],
+        &claims["https://api.openai.com/profile"]["email"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|e| valid_email(e) && !contains_credential(e, credentials))
+}
+
+fn valid_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    email.len() <= 254
+        && (1..=64).contains(&local.len())
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".'+_%-".contains(&c))
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+fn valid_account_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn extract_account_id_from_claims(claims: &Value) -> Option<String> {
@@ -526,12 +612,14 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: now + TOKEN_REFRESH_MARGIN_SECS + 30,
             account_id: None,
+            email: None,
         }));
         let stale = auth_with_token(Some(ChatGptToken {
             access_token: "stale".to_string(),
             refresh_token: "refresh".to_string(),
             expires_at: now + TOKEN_REFRESH_MARGIN_SECS - 1,
             account_id: None,
+            email: None,
         }));
         let missing = auth_with_token(None);
 
@@ -574,6 +662,7 @@ mod tests {
             refresh_token: "unused".to_string(),
             expires_at: i64::MAX,
             account_id: Some("account-a".to_string()),
+            email: None,
         };
         let auth = Arc::new(auth_with_token(Some(token)));
         provider.auth = auth.clone();
@@ -616,7 +705,10 @@ mod tests {
         }));
 
         assert_eq!(
-            extract_account_id_from_jwt(&token).as_deref(),
+            decode_claims(&token)
+                .as_ref()
+                .and_then(extract_account_id_from_claims)
+                .as_deref(),
             Some("acc-nested")
         );
     }
@@ -628,9 +720,121 @@ mod tests {
         }));
 
         assert_eq!(
-            extract_account_id_from_jwt(&token).as_deref(),
+            decode_claims(&token)
+                .as_ref()
+                .and_then(extract_account_id_from_claims)
+                .as_deref(),
             Some("org-123")
         );
+    }
+
+    #[test]
+    fn email_survives_same_grant_refresh_but_not_explicit_owner_changes_or_new_login() {
+        let response = |id, access| TokenResponse {
+            id_token: id,
+            access_token: access,
+            expires_in: None,
+            refresh_token: None,
+        };
+        let id = jwt(json!({"email":"alice+work@example.com"}));
+        let owner = jwt(json!({"sub":"user-A", "chatgpt_account_id":"account-shared"}));
+        let mut login = token_from_response(response(Some(id.clone()), owner.clone()), None);
+        assert_eq!(login.email.as_deref(), Some("alice+work@example.com"));
+        assert!(!serde_json::to_string(&login).unwrap().contains(&id));
+        login.refresh_token = "existing-refresh".into();
+        let refreshed = token_from_response(response(None, owner.clone()), Some(&login));
+        assert_eq!(refreshed.email, login.email);
+        assert_eq!(refreshed.refresh_token, "existing-refresh");
+        for changed in [
+            json!({"sub":"user-B", "chatgpt_account_id":"account-shared"}),
+            json!({"sub":"user-A", "chatgpt_account_id":"account-other"}),
+        ] {
+            assert!(
+                token_from_response(response(None, jwt(changed)), Some(&login))
+                    .email
+                    .is_none()
+            );
+        }
+        assert!(
+            token_from_response(response(None, owner), None)
+                .email
+                .is_none()
+        );
+        let updated = jwt(json!({"https://api.openai.com/profile": {"email":"new@example.org"}}));
+        assert_eq!(
+            token_from_response(response(None, updated), Some(&login))
+                .email
+                .as_deref(),
+            Some("new@example.org")
+        );
+    }
+
+    #[test]
+    fn local_summary_accepts_legacy_grants_and_revalidates_untrusted_hints() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = ChatGptAuth::token_path(&dir);
+        let summary = |value: &Value| {
+            let body = value.to_string();
+            fs::write(&path, &body).unwrap();
+            let label = ChatGptAuth::cached_account_in(&dir).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), body);
+            label
+        };
+        let mut grant = json!({"access_token":"opaque-secret", "refresh_token":"do-not-show",
+            "expires_at":0, "account_id":"acct-private-1294"});
+        assert_eq!(summary(&grant).as_deref(), Some("acct-private-1294"));
+        grant["masked_email"] = json!("a***@e***");
+        assert_eq!(summary(&grant).as_deref(), Some("acct-private-1294"));
+        grant["email"] = json!("new@example.com");
+        assert_eq!(summary(&grant).as_deref(), Some("new@example.com"));
+        grant["email"] = json!("do-not-show\u{1b}[31m");
+        for rejected_id in [
+            "fake\nidentity",
+            "opaque-secret",
+            "do-not-show",
+            "sk-sensitive",
+            "ghp_secret",
+            "rt_secret",
+            "jwt.payload.sig",
+        ] {
+            grant["account_id"] = json!(rejected_id);
+            assert_eq!(summary(&grant), None);
+        }
+        for rejected_email in [
+            "sk-sensitive@example.com",
+            "opaque-secret@example.com",
+            "a***@e***",
+        ] {
+            grant["email"] = json!(rejected_email);
+            assert_eq!(summary(&grant), None);
+        }
+        grant.as_object_mut().unwrap().remove("email");
+        grant["access_token"] = json!(jwt(json!({"email":"other@example.com"})));
+        assert_eq!(summary(&grant).as_deref(), Some("other@example.com"));
+        grant["access_token"] = json!(jwt(json!({"chatgpt_account_id":"acct-full-from-claim"})));
+        assert_eq!(summary(&grant).as_deref(), Some("acct-full-from-claim"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_claims_never_become_display_text() {
+        for input in [
+            "",
+            "not-an-email",
+            "a@@test.com",
+            "x\n@test.com",
+            "me@evil\u{1b}.com",
+            "a@domain.\u{202e}com",
+            "<div>@example.com",
+            "a@-evil.com",
+        ] {
+            assert!(!valid_email(input));
+        }
+        assert!(!valid_email(&format!("{}@test.com", "x".repeat(300))));
+        for id in ["", "abcdef\r", "bad😀account", "jwt.payload.sig"] {
+            assert!(!valid_account_id(id));
+        }
     }
 
     #[cfg(unix)]
@@ -653,6 +857,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             expires_at: 123,
             account_id: Some("account".to_string()),
+            email: None,
         });
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;

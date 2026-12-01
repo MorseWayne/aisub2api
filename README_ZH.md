@@ -204,6 +204,10 @@ aisub2api tui
 
 TUI 提供 8 个页面：Dashboard、Providers、Server、Limits、HTTP、Logging、Model、System。
 
+Dashboard 和 Providers 详情都能查看本地授权账号：ChatGPT 优先显示完整邮箱，没有邮箱时显示完整账号 ID；Copilot 显示 GitHub 的 `@用户名`。看板空间不足时，可在 Providers 里选中对应配置，按 `i` 查看完整账号。账号展示不会透露 API Key 或登录令牌。
+
+同一类型的多个 Provider 配置共用一份授权。旧授权如果只保留了脱敏邮箱，且没有其他身份信息，会显示 `identity unknown`。这不代表必须重新登录；要确认授权是否还能用，请在 Providers 里按 `t` 测试。
+
 适合用它完成这些操作：
 
 - 查看当前请求总数、错误数、平均延迟和各模型 token 用量。

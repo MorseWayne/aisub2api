@@ -596,6 +596,10 @@ pub fn render_help_overlay(f: &mut Frame, area: Rect) {
             Span::styled("  t           ", key_style),
             Span::raw("  Test provider connectivity/auth"),
         ]),
+        Line::from(vec![
+            Span::styled("  i           ", key_style),
+            Span::raw("  View full OAuth account details"),
+        ]),
         Line::from(""),
         Line::from(Span::styled(" General", section_style)),
         Line::from(""),
@@ -799,7 +803,142 @@ pub fn render_oauth_overlay(f: &mut Frame, area: Rect, overlay: &super::app::OAu
     f.render_widget(Paragraph::new(lines).centered(), inner);
 }
 
+// ── Scrollable detail overlay ──
+
+pub fn render_detail_overlay(f: &mut Frame, area: Rect, overlay: &super::app::DetailOverlay) {
+    let target_w = area.width.saturating_sub(4).clamp(24, 72);
+    let target_h = area.height.saturating_sub(2).clamp(6, 18);
+    let dialog = centered_rect_fixed(target_w, target_h, area);
+    f.render_widget(Clear, dialog);
+
+    let title = format!(" OAuth Account · {} ", overlay.provider_id);
+    let block = Block::default()
+        .title(title)
+        .title_style(
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::BG_DARK));
+    let inner = block.inner(dialog);
+    f.render_widget(block, dialog);
+
+    if inner.width == 0 || inner.height == 0 {
+        overlay.max_scroll.set(Some(0));
+        return;
+    }
+
+    let (body_area, footer_area) = if inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner, None)
+    };
+
+    let pad = if body_area.width > 4 { "  " } else { "" };
+    let wrap_width = (body_area.width as usize)
+        .saturating_sub(pad.len() * 2)
+        .max(1);
+    let type_name = match overlay.provider_type {
+        aisub2api_config::settings::ProviderType::ChatGPT => "ChatGPT",
+        aisub2api_config::settings::ProviderType::Copilot => "Copilot",
+        ref other => other.display_name(),
+    };
+    let account_style = if overlay.account.eq_ignore_ascii_case("not signed in") {
+        warn_style()
+    } else if overlay.account.eq_ignore_ascii_case("identity unknown") {
+        dim_style()
+    } else {
+        Style::default().fg(theme::FG).add_modifier(Modifier::BOLD)
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(format!("{pad}Provider  "), dim_style()),
+            Span::styled(
+                format!("{} ({type_name})", overlay.provider_id),
+                Style::default().fg(theme::FG),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(format!("{pad}Account"), dim_style())),
+    ];
+
+    for chunk in wrap_chars(&overlay.account, wrap_width) {
+        lines.push(Line::from(Span::styled(
+            format!("{pad}{chunk}"),
+            account_style,
+        )));
+    }
+
+    if overlay.shared_ids.len() > 1 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{pad}Shared by {} {type_name} configs",
+                overlay.shared_ids.len()
+            ),
+            dim_style(),
+        )));
+        let ids_text = overlay.shared_ids.join(", ");
+        for chunk in wrap_chars(&ids_text, wrap_width) {
+            lines.push(Line::from(Span::styled(
+                format!("{pad}{chunk}"),
+                Style::default().fg(theme::FG),
+            )));
+        }
+    }
+
+    let total_lines = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let viewport = body_area.height;
+    let max_scroll = total_lines.saturating_sub(viewport);
+    overlay.max_scroll.set(Some(max_scroll));
+    let scroll = overlay.scroll.min(max_scroll);
+
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body_area);
+
+    if let Some(footer) = footer_area {
+        let footer_text = if max_scroll > 0 {
+            let start = scroll.saturating_add(1);
+            let end = scroll.saturating_add(viewport).min(total_lines);
+            format!("{pad}{start}-{end}/{total_lines}  ↑↓ scroll  Esc close")
+        } else {
+            format!("{pad}Esc close")
+        };
+        f.render_widget(Paragraph::new(footer_text).style(dim_style()), footer);
+    }
+}
+
 // ── Helpers ──
+
+pub fn wrap_chars(text: &str, max_width: usize) -> Vec<String> {
+    let width = max_width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count == width {
+            lines.push(current);
+            current = String::new();
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
 
 pub fn mask_value(s: &str) -> String {
     if s.len() <= 8 {

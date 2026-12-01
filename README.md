@@ -118,7 +118,9 @@ aisub2api clean --yes                # Clear local logs and metrics.db (stop the
 aisub2api tui                        # Launch interactive terminal UI config interface
 ```
 
-Keyboard-navigable TUI for configuration management, provider management, and model list browsing.
+Dashboard and Providers → Detail show the locally saved OAuth account: the full email address for ChatGPT (or the full account ID if no email is available), and a GitHub `@login` for Copilot. If the dashboard shortens a long value, select the provider and press `i` to see the complete account. The account display never shows API keys or tokens.
+
+Configurations of the same provider type share one login. An older grant with only a masked email and no other identity information shows `identity unknown`. This doesn't mean you need to sign in again. Press `t` in Providers to test the connection.
 
 ![TUI Model Selection](images/tui-chatgpt-model-aliases.svg)
 

@@ -1,5 +1,6 @@
 //! Provider trait and implementations for upstream API adapters.
 
+pub mod account;
 pub mod anthropic;
 mod chat_completions;
 pub mod chatgpt;

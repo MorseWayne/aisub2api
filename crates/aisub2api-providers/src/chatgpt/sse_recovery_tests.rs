@@ -243,6 +243,7 @@ fn token() -> ChatGptToken {
         refresh_token: String::new(),
         expires_at: i64::MAX,
         account_id: None,
+        email: None,
     }
 }
 
