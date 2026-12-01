@@ -1,5 +1,16 @@
 # Changelog
 
+## v6.0.11 - 2026-12-01
+
+### Added
+
+- Show the locally authorized account in the TUI dashboard and provider details: the ChatGPT email (or account ID) and the GitHub `@login` for Copilot. Shared logins are marked. In Providers, press `i` to read the full account on a narrow terminal. Viewing an account does not contact the provider, and a missing identity does not invalidate an existing login.
+
+### Fixed
+
+- Prefer `max_completion_tokens` when a Chat Completions request also specifies `max_tokens`.
+- Use upstream token usage to calibrate ChatGPT context warnings, track tool-result sizes, preserve structured stream error attribution, and count downstream backpressure as a delivery failure.
+
 ## v6.0.10 - 2026-11-19
 
 ### Added
