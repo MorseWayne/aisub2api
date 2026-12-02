@@ -1,5 +1,12 @@
 # Changelog
 
+## v6.0.12 - 2026-12-02
+
+### Fixed
+
+- Wire `[log] raw_api_payloads` and `[log] raw_sse_events` into downstream request routes and upstream providers (ChatGPT, OpenAI, Anthropic, and Copilot), emitting compact JSON payloads and upstream SSE/WebSocket events only when explicitly enabled while never logging auth headers or bearer tokens.
+- Default omitted or `null` `strict` to `false` on ChatGPT native Responses function tools (including `additional_tools` items) whose JSON schema contains optional properties, preventing the upstream backend from promoting optional parameters into `required` while preserving explicit `strict` values and all-required tools.
+
 ## v6.0.11 - 2026-12-01
 
 ### Added
