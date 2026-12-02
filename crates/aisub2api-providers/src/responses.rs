@@ -1367,21 +1367,7 @@ pub fn stream_responses_response(
     )
 }
 
-pub fn stream_responses_response_with_context(
-    response: reqwest::Response,
-    marker_mode: ReasoningMarkerMode,
-    correlation: ResponsesCorrelation,
-    max_sse_frame_bytes: u64,
-) -> BoxStream<'static, Result<ProviderEvent, ProviderError>> {
-    stream_responses_response_with_context_and_observer(
-        response,
-        marker_mode,
-        correlation,
-        max_sse_frame_bytes,
-        |_| {},
-    )
-}
-
+#[cfg(test)]
 pub fn stream_responses_response_with_context_and_provider_observer(
     response: reqwest::Response,
     marker_mode: ReasoningMarkerMode,
@@ -1453,6 +1439,7 @@ where
 
 /// Preserve Responses terminal failure events for a matching downstream
 /// instead of reducing them to the provider-neutral error taxonomy.
+#[cfg(test)]
 pub fn stream_native_responses_response_with_provider_observer(
     response: reqwest::Response,
     observer: Option<ProviderRequestObserver>,

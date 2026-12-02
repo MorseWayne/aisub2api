@@ -149,8 +149,10 @@ pub fn init_logging(log_config: &LogConfig, tui_mode: bool) -> anyhow::Result<()
     }
 
     tracing::info!(
-        "Logging initialized: level={level}, file={}",
-        log_file.display()
+        "Logging initialized: level={level}, file={}, raw_api_payloads={}, raw_sse_events={}",
+        log_file.display(),
+        log_config.raw_api_payloads,
+        log_config.raw_sse_events
     );
     if !tui_mode && log_config.with_stdout {
         tracing::info!("Dual output: file + stderr");
@@ -165,12 +167,20 @@ fn build_filter(log_config: &LogConfig) -> EnvFilter {
         EnvFilter::new(level)
     });
 
-    base.add_directive("hickory_proto=warn".parse().expect("valid filter"))
+    let mut filter = base
+        .add_directive("hickory_proto=warn".parse().expect("valid filter"))
         .add_directive("hickory_resolver=warn".parse().expect("valid filter"))
         .add_directive("hyper=warn".parse().expect("valid filter"))
         .add_directive("hyper_util=warn".parse().expect("valid filter"))
         .add_directive("reqwest=warn".parse().expect("valid filter"))
-        .add_directive("tower_http=info".parse().expect("valid filter"))
+        .add_directive("tower_http=info".parse().expect("valid filter"));
+    if log_config.raw_api_payloads {
+        filter = filter.add_directive("aisub2api::raw_payload=info".parse().expect("valid filter"));
+    }
+    if log_config.raw_sse_events {
+        filter = filter.add_directive("aisub2api::raw_sse=info".parse().expect("valid filter"));
+    }
+    filter
 }
 
 pub fn default_log_file() -> PathBuf {

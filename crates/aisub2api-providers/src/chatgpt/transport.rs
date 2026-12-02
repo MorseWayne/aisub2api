@@ -1133,6 +1133,16 @@ where
             return Err(error);
         }
     };
+    if provider.raw_log.raw_api_payloads {
+        let request_id_str = request_id.to_string();
+        crate::raw_log::log_raw_api_payload_str(
+            "upstream_request",
+            &provider.id,
+            "websocket",
+            Some(&request_id_str),
+            &request_text,
+        );
+    }
     let mut startup_events = Vec::new();
     let mut startup_bytes = 0_usize;
     let mut startup_phase = ChatGptWebSocketPhase::Send;

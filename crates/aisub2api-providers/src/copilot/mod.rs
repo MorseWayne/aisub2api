@@ -48,6 +48,7 @@ pub struct CopilotProvider {
     model_cache: RwLock<Vec<ModelInfo>>,
     model_endpoints: RwLock<HashMap<String, Vec<String>>>,
     payload_limits: crate::http::ResponsePayloadLimits,
+    raw_log: crate::raw_log::RawLogOptions,
 }
 
 impl CopilotProvider {
@@ -83,6 +84,7 @@ impl CopilotProvider {
             model_cache: RwLock::new(Vec::new()),
             model_endpoints: RwLock::new(HashMap::new()),
             payload_limits: crate::http::ResponsePayloadLimits::from_settings(settings),
+            raw_log: crate::raw_log::RawLogOptions::from_settings(settings),
         })
     }
 
@@ -217,6 +219,9 @@ impl CopilotProvider {
         }
 
         debug!("Copilot messages API request to {url}");
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let response =
             send_upstream_request(self.http_client.post(&url).headers(headers).json(&body)).await?;
@@ -226,9 +231,25 @@ impl CopilotProvider {
         }
 
         if request.stream {
-            Ok(sse::stream_anthropic_sse_response(
-                response,
-                self.payload_limits.max_sse_frame_bytes,
+            let raw_sse_events = self.raw_log.raw_sse_events;
+            let provider_id = self.id.clone();
+            Ok(Box::pin(
+                sse::stream_anthropic_sse_response(
+                    response,
+                    self.payload_limits.max_sse_frame_bytes,
+                )
+                .map(move |event| {
+                    if raw_sse_events && let Ok(sse) = &event {
+                        crate::raw_log::log_raw_sse_named_event(
+                            &provider_id,
+                            "/v1/messages",
+                            None,
+                            &sse.event,
+                            &sse.data,
+                        );
+                    }
+                    event
+                }),
             ))
         } else {
             let body =
@@ -256,6 +277,9 @@ impl CopilotProvider {
         let body = chat_completions::convert_to_openai_chat(&request);
 
         debug!("Copilot chat completions API request to {url}");
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let response =
             send_upstream_request(self.http_client.post(&url).headers(headers).json(&body)).await?;
@@ -266,10 +290,12 @@ impl CopilotProvider {
 
         if request.stream {
             Ok(
-                crate::chat_completions::stream_openai_response_with_marker_mode(
+                crate::chat_completions::stream_openai_response_with_marker_mode_observer_and_raw_log(
                     response,
                     marker_mode_from_request(&request),
+                    None,
                     self.payload_limits.max_sse_frame_bytes,
+                    self.raw_log.raw_sse_events.then(|| self.id.clone()),
                 ),
             )
         } else {
@@ -302,6 +328,9 @@ impl CopilotProvider {
         }
 
         debug!("Copilot responses API request to {url}");
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let response =
             send_upstream_request(self.http_client.post(&url).headers(headers).json(&body)).await?;
@@ -311,12 +340,26 @@ impl CopilotProvider {
         }
 
         if request.stream {
-            Ok(crate::responses::stream_responses_response_with_context(
-                response,
-                marker_mode_from_request(&request),
-                correlation,
-                self.payload_limits.max_sse_frame_bytes,
-            ))
+            let raw_sse_events = self.raw_log.raw_sse_events;
+            let provider_id = self.id.clone();
+            Ok(
+                crate::responses::stream_responses_response_with_context_and_observer(
+                    response,
+                    marker_mode_from_request(&request),
+                    correlation,
+                    self.payload_limits.max_sse_frame_bytes,
+                    move |event| {
+                        if raw_sse_events {
+                            crate::raw_log::log_raw_sse_event(
+                                &provider_id,
+                                "/responses",
+                                None,
+                                event,
+                            );
+                        }
+                    },
+                ),
+            )
         } else {
             let body =
                 read_upstream_response_text(response, self.payload_limits.max_response_body_bytes)

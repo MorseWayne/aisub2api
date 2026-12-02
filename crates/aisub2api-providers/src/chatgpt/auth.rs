@@ -83,8 +83,13 @@ pub struct ChatGptAuth {
 impl ChatGptAuth {
     #[cfg(test)]
     pub(super) fn for_test() -> Arc<Self> {
+        Self::for_test_with_token(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_token(token: Option<ChatGptToken>) -> Arc<Self> {
         Arc::new(Self {
-            token: RwLock::new(None),
+            token: RwLock::new(token),
             token_refresh_lock: Mutex::new(()),
             token_dir: std::env::temp_dir()
                 .join(format!("aisub2api-auth-{}", uuid::Uuid::new_v4())),

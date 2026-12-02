@@ -27,6 +27,7 @@ pub struct AnthropicProvider {
     client: Client,
     base_url: String,
     payload_limits: ResponsePayloadLimits,
+    raw_log: crate::raw_log::RawLogOptions,
 }
 
 impl AnthropicProvider {
@@ -77,7 +78,13 @@ impl AnthropicProvider {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             payload_limits,
+            raw_log: crate::raw_log::RawLogOptions::default(),
         })
+    }
+
+    pub fn with_raw_log(mut self, raw_log: crate::raw_log::RawLogOptions) -> Self {
+        self.raw_log = raw_log;
+        self
     }
 }
 
@@ -112,6 +119,9 @@ impl Provider for AnthropicProvider {
         inject_cache_control(&mut body);
 
         debug!("Anthropic request to {url}");
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let mut upstream_request = self.client.post(&url).json(&body);
         // Only protocol negotiation belongs to the client. Authentication and
@@ -128,9 +138,23 @@ impl Provider for AnthropicProvider {
         }
 
         if request.stream {
+            let raw_sse_events = self.raw_log.raw_sse_events;
+            let provider_id = self.id.clone();
             Ok(Box::pin(
-                stream_anthropic_response(response, self.payload_limits.max_sse_frame_bytes)
-                    .map(|event| event.map(ProviderEvent::from)),
+                stream_anthropic_response(response, self.payload_limits.max_sse_frame_bytes).map(
+                    move |event| {
+                        if raw_sse_events && let Ok(sse) = &event {
+                            crate::raw_log::log_raw_sse_named_event(
+                                &provider_id,
+                                "/v1/messages",
+                                None,
+                                &sse.event,
+                                &sse.data,
+                            );
+                        }
+                        event.map(ProviderEvent::from)
+                    },
+                ),
             ))
         } else {
             let body =

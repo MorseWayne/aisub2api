@@ -29,3 +29,6 @@ sha2 = "0.10"
 zstd = "0.13"
 rand = "0.8"
 base64 = "0.22"
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

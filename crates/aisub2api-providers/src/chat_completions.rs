@@ -79,6 +79,7 @@ pub(crate) fn stream_openai_response(
     stream_openai_response_with_marker_mode(response, ReasoningMarkerMode::Strict, 1024 * 1024)
 }
 
+#[cfg(test)]
 pub(crate) fn stream_openai_response_with_marker_mode(
     response: reqwest::Response,
     marker_mode: ReasoningMarkerMode,
@@ -92,11 +93,28 @@ pub(crate) fn stream_openai_response_with_marker_mode(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn stream_openai_response_with_marker_mode_and_observer(
     response: reqwest::Response,
     marker_mode: ReasoningMarkerMode,
     observer: Option<ProviderRequestObserver>,
     max_sse_frame_bytes: u64,
+) -> BoxStream<'static, Result<SseEvent, ProviderError>> {
+    stream_openai_response_with_marker_mode_observer_and_raw_log(
+        response,
+        marker_mode,
+        observer,
+        max_sse_frame_bytes,
+        None,
+    )
+}
+
+pub(crate) fn stream_openai_response_with_marker_mode_observer_and_raw_log(
+    response: reqwest::Response,
+    marker_mode: ReasoningMarkerMode,
+    observer: Option<ProviderRequestObserver>,
+    max_sse_frame_bytes: u64,
+    raw_sse_provider: Option<String>,
 ) -> BoxStream<'static, Result<SseEvent, ProviderError>> {
     let (tx, rx) = mpsc::channel::<Result<SseEvent, ProviderError>>(64);
 
@@ -129,6 +147,16 @@ pub(crate) fn stream_openai_response_with_marker_mode_and_observer(
                         return;
                     }
                     while let Some(event_str) = decoder.next_frame() {
+                        if let Some(provider_id) = raw_sse_provider.as_deref()
+                            && !event_str.trim().is_empty()
+                        {
+                            crate::raw_log::log_raw_sse_frame(
+                                provider_id,
+                                "/chat/completions",
+                                None,
+                                &event_str,
+                            );
+                        }
                         if is_sse_done(&event_str) {
                             saw_done = true;
                             continue;
@@ -150,6 +178,16 @@ pub(crate) fn stream_openai_response_with_marker_mode_and_observer(
                     }
                     match decoder.finish() {
                         Ok(Some(event_str)) => {
+                            if let Some(provider_id) = raw_sse_provider.as_deref()
+                                && !event_str.trim().is_empty()
+                            {
+                                crate::raw_log::log_raw_sse_frame(
+                                    provider_id,
+                                    "/chat/completions",
+                                    None,
+                                    &event_str,
+                                );
+                            }
                             if is_sse_done(&event_str) {
                                 saw_done = true;
                             } else if let Some(openai_chunk) = parse_openai_chunk(&event_str) {

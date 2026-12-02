@@ -632,10 +632,20 @@ struct ChatGptUpstreamEventHandlerState {
     runtime_ids: Arc<RwLock<ChatGptRuntimeIds>>,
     context_usage: Arc<StdMutex<HashMap<ContextUsageKey, ContextUsageBaseline>>>,
     pending_context_usage: Option<PendingContextUsage>,
+    raw_sse_events: bool,
 }
 
 impl ChatGptUpstreamEventHandlerState {
     fn handle(&self, event: &Value) {
+        if self.raw_sse_events {
+            let request_id = self.request_id.to_string();
+            crate::raw_log::log_raw_sse_event(
+                &self.provider_id,
+                self.transport,
+                Some(&request_id),
+                event,
+            );
+        }
         let event_type = event
             .get("type")
             .and_then(|value| value.as_str())
@@ -805,6 +815,7 @@ pub struct ChatGptProvider {
     cached_rate_limits: Arc<Mutex<CachedRateLimits>>,
     context_usage: Arc<StdMutex<HashMap<ContextUsageKey, ContextUsageBaseline>>>,
     payload_limits: crate::http::ResponsePayloadLimits,
+    pub(super) raw_log: crate::raw_log::RawLogOptions,
 }
 
 impl ChatGptProvider {
@@ -852,7 +863,13 @@ impl ChatGptProvider {
             })),
             context_usage: Arc::new(StdMutex::new(HashMap::new())),
             payload_limits: crate::http::ResponsePayloadLimits::from_settings(settings),
+            raw_log: crate::raw_log::RawLogOptions::from_settings(settings),
         })
+    }
+
+    pub fn with_raw_log(mut self, raw_log: crate::raw_log::RawLogOptions) -> Self {
+        self.raw_log = raw_log;
+        self
     }
 
     pub(super) fn runtime_ids_snapshot(&self) -> ChatGptRuntimeIds {
@@ -1287,6 +1304,16 @@ impl ChatGptProvider {
             endpoint = %self.endpoint,
             "ChatGPT upstream request started"
         );
+        if self.raw_log.raw_api_payloads {
+            let request_id_str = request_id.to_string();
+            crate::raw_log::log_raw_api_payload(
+                "upstream_request",
+                &self.id,
+                &self.endpoint,
+                Some(&request_id_str),
+                body,
+            );
+        }
 
         let mut request_builder = self
             .http_client
@@ -1820,6 +1847,7 @@ impl ChatGptProvider {
             runtime_ids: self.runtime_ids_handle(),
             context_usage: Arc::clone(&self.context_usage),
             pending_context_usage,
+            raw_sse_events: self.raw_log.raw_sse_events,
         };
         move |event| state.handle(event)
     }
@@ -2545,10 +2573,21 @@ impl Provider for ChatGptProvider {
             },
         );
         let usage_cache = Arc::clone(&self.context_usage);
+        let raw_sse_events = self.raw_log.raw_sse_events;
+        let provider_id = self.id.clone();
+        let request_id_str = request_id.to_string();
         let stream = crate::responses::stream_native_responses_response(
             response,
             self.payload_limits.max_sse_frame_bytes,
             move |event| {
+                if raw_sse_events {
+                    crate::raw_log::log_raw_sse_event(
+                        &provider_id,
+                        "/responses",
+                        Some(&request_id_str),
+                        event,
+                    );
+                }
                 crate::responses::notify_stream_metadata(observer.as_ref(), event);
                 notify_stream_context_overflow(observer.as_ref(), event);
                 if let Some(input_tokens) =
@@ -4240,6 +4279,8 @@ fn normalize_chatgpt_native_responses_body(
     object.remove("temperature");
     object.remove("top_p");
 
+    normalize_chatgpt_native_tool_strict_defaults(object);
+
     if responses_lite {
         object.insert("parallel_tool_calls".to_string(), Value::Bool(false));
         let reasoning = object
@@ -4260,6 +4301,85 @@ fn normalize_chatgpt_native_responses_body(
         requested,
         effective: None,
     }
+}
+
+/// The ChatGPT Codex Responses backend defaults omitted `strict` on function
+/// tools to `true` and rewrites every property into `required`, forcing the
+/// model to populate optional parameters (such as sandbox escalation fields).
+/// When a client omits `strict` on a function tool whose schema has optional
+/// properties, explicitly send `strict: false` so optional parameters stay
+/// optional while preserving any explicit `strict: true` / `strict: false`.
+fn normalize_chatgpt_native_tool_strict_defaults(object: &mut serde_json::Map<String, Value>) {
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        apply_non_strict_default_to_optional_function_tools(tools);
+    }
+    if let Some(input_items) = object.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input_items {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                && let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut)
+            {
+                apply_non_strict_default_to_optional_function_tools(tools);
+            }
+        }
+    }
+}
+
+fn apply_non_strict_default_to_optional_function_tools(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(tool_obj) = tool.as_object_mut() else {
+            continue;
+        };
+        if tool_obj.get("type").and_then(Value::as_str) != Some("function") {
+            continue;
+        }
+        if !matches!(tool_obj.get("strict"), None | Some(Value::Null)) {
+            continue;
+        }
+        if tool_obj
+            .get("parameters")
+            .is_some_and(schema_has_optional_properties)
+        {
+            tool_obj.insert("strict".to_string(), Value::Bool(false));
+        }
+    }
+}
+
+fn schema_has_optional_properties(schema: &Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        let required: std::collections::HashSet<&str> = object
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if properties
+            .keys()
+            .any(|key| !required.contains(key.as_str()))
+        {
+            return true;
+        }
+        if properties.values().any(schema_has_optional_properties) {
+            return true;
+        }
+    }
+    if object
+        .get("items")
+        .is_some_and(schema_has_optional_properties)
+    {
+        return true;
+    }
+    for combinator in ["anyOf", "oneOf", "allOf"] {
+        if object
+            .get(combinator)
+            .and_then(Value::as_array)
+            .is_some_and(|variants| variants.iter().any(schema_has_optional_properties))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn request_has_delegation_tool(request: &MessagesRequest) -> bool {
@@ -9980,6 +10100,7 @@ mod tests {
                 max_response_body_bytes: 1024 * 1024,
                 max_sse_frame_bytes: 1024 * 1024,
             },
+            raw_log: crate::raw_log::RawLogOptions::default(),
             remote_models: Arc::new(RwLock::new(ChatGptModelCatalog::default())),
             cached_rate_limits: Arc::new(Mutex::new(CachedRateLimits {
                 snapshots: Vec::new(),
@@ -10091,5 +10212,233 @@ mod tests {
                 .flatten()
         })?;
         Some((header_end, content_length))
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuffer {
+        type Writer = TestLogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    async fn sse_tool_call_server(sse_body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+                sse_body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        format!("http://{addr}/responses")
+    }
+
+    #[test]
+    fn chatgpt_native_responses_raw_logging_respects_flags_and_omits_tokens() {
+        let sse_body = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_probe_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo probe-marker-1\\\",\\\"description\\\":\\\"probe\\\",\\\"sandbox_permissions\\\":\\\"workspace-write\\\",\\\"justification\\\":\\\"\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_probe_1\",\"status\":\"completed\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let run_case = |raw_log: crate::raw_log::RawLogOptions| -> String {
+            let buffer = TestLogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_target(true)
+                .with_writer(buffer.clone())
+                .finish();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            tracing::subscriber::with_default(subscriber, || {
+                rt.block_on(async {
+                    let endpoint = sse_tool_call_server(sse_body.to_string()).await;
+                    let mut provider = test_chatgpt_provider(endpoint).await.with_raw_log(raw_log);
+                    provider.auth = ChatGptAuth::for_test_with_token(Some(chatgpt_test_token()));
+                    let request = crate::provider::NativeResponsesRequest {
+                        body: json!({
+                            "model": "gpt-6.2-astra",
+                            "stream": true,
+                            "store": false,
+                            "input": [{"role": "user", "content": "probe-marker-1"}],
+                            "tools": [{
+                                "type": "function",
+                                "name": "bash",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "command": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "sandbox_permissions": {"type": "string"},
+                                        "justification": {"type": "string"}
+                                    },
+                                    "required": ["description", "command"]
+                                }
+                            }]
+                        }),
+                        headers: HeaderMap::new(),
+                    };
+
+                    let mut response = provider
+                        .responses(request, None)
+                        .await
+                        .expect("native responses request should succeed");
+                    while let Some(item) = response.stream.next().await {
+                        let _ = item.expect("stream event should succeed");
+                    }
+                });
+            });
+
+            let bytes = buffer.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let enabled_logs = run_case(crate::raw_log::RawLogOptions {
+            raw_api_payloads: true,
+            raw_sse_events: true,
+        });
+        assert!(enabled_logs.contains("aisub2api::raw_payload"));
+        assert!(enabled_logs.contains("direction=\"upstream_request\""));
+        assert!(enabled_logs.contains("probe-marker-1"));
+        assert!(enabled_logs.contains("\"required\":[\"description\",\"command\"]"));
+        assert!(enabled_logs.contains("aisub2api::raw_sse"));
+        assert!(enabled_logs.contains("call_probe_1"));
+        assert!(enabled_logs.contains("justification"));
+        assert!(!enabled_logs.contains("Bearer "));
+        assert!(!enabled_logs.contains("authorization"));
+
+        let disabled_logs = run_case(crate::raw_log::RawLogOptions {
+            raw_api_payloads: false,
+            raw_sse_events: false,
+        });
+        assert!(!disabled_logs.contains("aisub2api::raw_payload"));
+        assert!(!disabled_logs.contains("aisub2api::raw_sse"));
+        assert!(!disabled_logs.contains("call_probe_1"));
+    }
+
+    #[test]
+    fn chatgpt_native_responses_sets_strict_false_only_for_omitted_optional_function_tools() {
+        let mut body = json!({
+            "model": "gpt-6.2-astra",
+            "stream": true,
+            "store": false,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "bash",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "description": {"type": "string"},
+                            "command": {"type": "string"},
+                            "sandbox_permissions": {"type": "string"},
+                            "justification": {"type": "string"}
+                        },
+                        "required": ["description", "command"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "nested_optional",
+                    "strict": null,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "options": {
+                                "type": "object",
+                                "properties": {
+                                    "mode": {"type": "string"},
+                                    "note": {"type": "string"}
+                                },
+                                "required": ["mode"]
+                            }
+                        },
+                        "required": ["options"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "explicit_strict",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "string"},
+                            "b": {"type": "string"}
+                        },
+                        "required": ["a"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "all_required",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"}
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "type": "web_search"
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "extra_bash",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {"type": "string"},
+                                    "workdir": {"type": "string"}
+                                },
+                                "required": ["command"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        normalize_chatgpt_native_responses_body(&mut body, true);
+
+        assert_eq!(body["tools"][0]["strict"], json!(false));
+        assert_eq!(body["tools"][1]["strict"], json!(false));
+        assert_eq!(body["tools"][2]["strict"], json!(true));
+        assert!(body["tools"][3].get("strict").is_none());
+        assert!(body["tools"][4].get("strict").is_none());
+        assert_eq!(body["input"][0]["tools"][0]["strict"], json!(false));
     }
 }

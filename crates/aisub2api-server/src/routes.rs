@@ -159,11 +159,12 @@ pub(crate) async fn execute_messages_request(
     protocol: DownstreamProtocol,
 ) -> Response {
     let start = std::time::Instant::now();
-    let (observability_enabled, observability_idle_gap_ms, stream_config) = {
+    let (observability_enabled, observability_idle_gap_ms, raw_api_payloads, stream_config) = {
         let settings = state.settings.read().await;
         (
             settings.observability.enabled,
             settings.observability.idle_gap_ms,
+            settings.log.raw_api_payloads,
             StreamResponseConfig::from_settings(&settings),
         )
     };
@@ -196,6 +197,15 @@ pub(crate) async fn execute_messages_request(
     let resolved = resolve_upstream_request(&state, &request).await;
 
     log_resolved_request(&request, &resolved);
+    if raw_api_payloads && let Ok(payload) = serde_json::to_value(&request) {
+        aisub2api_providers::log_raw_api_payload(
+            "downstream_request",
+            &resolved.provider_id,
+            "/v1/messages",
+            None,
+            &payload,
+        );
+    }
 
     // --- Concurrent request deduplication ---
     // Compute a hash of the full request to identify identical inflight requests.
@@ -394,11 +404,12 @@ pub(crate) async fn execute_responses_request(
 ) -> Response {
     let start = std::time::Instant::now();
     let protocol = DownstreamProtocol::responses(downstream_model.clone(), serde_json::Map::new());
-    let (observability_enabled, observability_idle_gap_ms, stream_config) = {
+    let (observability_enabled, observability_idle_gap_ms, raw_api_payloads, stream_config) = {
         let settings = state.settings.read().await;
         (
             settings.observability.enabled,
             settings.observability.idle_gap_ms,
+            settings.log.raw_api_payloads,
             StreamResponseConfig::from_settings(&settings),
         )
     };
@@ -453,6 +464,19 @@ pub(crate) async fn execute_responses_request(
         );
     }
 
+    let request_id = Uuid::new_v4();
+    let request_hash = request_id.as_u128() as u64;
+    if raw_api_payloads {
+        let request_id_str = request_id.to_string();
+        aisub2api_providers::log_raw_api_payload(
+            "downstream_request",
+            &provider_id,
+            "/v1/responses",
+            Some(&request_id_str),
+            &body,
+        );
+    }
+
     if let Some(object) = body.as_object_mut() {
         object.insert("model".to_string(), Value::String(upstream_model.clone()));
         apply_responses_alias_reasoning_effort(object, alias_reasoning_effort);
@@ -497,8 +521,6 @@ pub(crate) async fn execute_responses_request(
     let observer_state = Arc::new(StdMutex::new(RequestObserverState::default()));
     let provider_observer = Some(provider_request_observer(observer_state.clone()));
     let upstream_connect_start = std::time::Instant::now();
-    let request_id = Uuid::new_v4();
-    let request_hash = request_id.as_u128() as u64;
     let (broadcast_tx, _) = broadcast::channel::<InflightEvent>(1);
     let request = NativeResponsesRequest {
         body,
@@ -5513,4 +5535,189 @@ fn native_stream_failure_keeps_structured_code_without_a_body_preview() {
         assert_eq!(metadata.retry_after, Some(3));
         assert_eq!(metadata.request_id.as_deref(), Some("req-test"));
     }
+}
+
+#[test]
+fn native_responses_downstream_raw_payload_logging_respects_flag() {
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    struct StaticNativeProvider;
+
+    #[async_trait::async_trait]
+    impl aisub2api_providers::Provider for StaticNativeProvider {
+        fn id(&self) -> &str {
+            "chatgpt"
+        }
+
+        async fn chat(
+            &self,
+            _request: MessagesRequest,
+        ) -> Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<ProviderEvent, aisub2api_providers::ProviderError>,
+            >,
+            aisub2api_providers::ProviderError,
+        > {
+            unreachable!()
+        }
+
+        async fn responses(
+            &self,
+            _request: NativeResponsesRequest,
+            _observer: Option<aisub2api_providers::provider::ProviderRequestObserver>,
+        ) -> Result<NativeResponsesResponse, aisub2api_providers::ProviderError> {
+            let completed = SseEvent {
+                event: "response.completed".to_string(),
+                data: json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}),
+            };
+            let stream = futures::stream::iter(vec![Ok(ProviderEvent::openai_responses(
+                completed,
+                Vec::new(),
+            ))]);
+            Ok(NativeResponsesResponse {
+                headers: HeaderMap::new(),
+                stream: Box::pin(stream),
+            })
+        }
+
+        async fn list_models(
+            &self,
+        ) -> Result<Vec<aisub2api_core::ModelInfo>, aisub2api_providers::ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let run_case = |raw_api_payloads: bool| -> String {
+        let buffer = BufferWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(true)
+            .with_writer(buffer.clone())
+            .finish();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let mut providers = std::collections::HashMap::new();
+                providers.insert(
+                    "chatgpt".to_string(),
+                    aisub2api_config::settings::ProviderConfig {
+                        api_key: String::new(),
+                        base_url: String::new(),
+                        proxy: String::new(),
+                        provider_type: Some(aisub2api_config::settings::ProviderType::ChatGPT),
+                        copilot: None,
+                        chatgpt: None,
+                        runtime: Default::default(),
+                        reasoning_markers: Default::default(),
+                    },
+                );
+                let mut settings = aisub2api_config::Settings {
+                    providers,
+                    model: aisub2api_config::settings::ModelConfig {
+                        default: aisub2api_config::settings::ModelAliasConfig::new(
+                            "chatgpt/gpt-6.2-astra",
+                        ),
+                        reasoning: None,
+                        opus: None,
+                        sonnet: None,
+                        haiku: None,
+                    },
+                    server: aisub2api_config::settings::ServerConfig {
+                        host: "127.0.0.1".to_string(),
+                        port: 0,
+                        auth_token: "secret-token-xyz".to_string(),
+                        ..aisub2api_config::settings::ServerConfig::default()
+                    },
+                    admin: aisub2api_config::settings::AdminConfig { auth_token: None },
+                    limits: aisub2api_config::settings::LimitsConfig::default(),
+                    http: aisub2api_config::settings::HttpConfig::default(),
+                    log: aisub2api_config::settings::LogConfig {
+                        raw_api_payloads,
+                        ..aisub2api_config::settings::LogConfig::default()
+                    },
+                    observability: aisub2api_config::settings::ObservabilityConfig::default(),
+                };
+                settings.observability.enabled = false;
+                let state = AppState::new(settings, None);
+                state
+                    .provider_registry
+                    .write()
+                    .await
+                    .insert_if_absent("chatgpt", Arc::new(StaticNativeProvider));
+
+                let mut headers = HeaderMap::new();
+                headers.insert("authorization", "Bearer secret-token-xyz".parse().unwrap());
+                let body = json!({
+                    "model": "chatgpt/gpt-6.2-astra",
+                    "stream": true,
+                    "store": false,
+                    "input": [{"role": "user", "content": "route-probe-marker"}],
+                    "tools": [{
+                        "type": "function",
+                        "name": "bash",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string"},
+                                "description": {"type": "string"},
+                                "justification": {"type": "string"}
+                            },
+                            "required": ["description", "command"]
+                        }
+                    }]
+                });
+
+                let response = execute_responses_request(
+                    state,
+                    headers,
+                    body,
+                    "chatgpt/gpt-6.2-astra".to_string(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    };
+
+    let enabled = run_case(true);
+    assert!(enabled.contains("aisub2api::raw_payload"));
+    assert!(enabled.contains("direction=\"downstream_request\""));
+    assert!(enabled.contains("route-probe-marker"));
+    assert!(enabled.contains("\"required\":[\"description\",\"command\"]"));
+    assert!(!enabled.contains("secret-token-xyz"));
+
+    let disabled = run_case(false);
+    assert!(!disabled.contains("aisub2api::raw_payload"));
+    assert!(!disabled.contains("route-probe-marker"));
 }

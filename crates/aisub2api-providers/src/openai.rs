@@ -36,6 +36,7 @@ pub struct OpenAiProvider {
     request_policy: UpstreamRequestPolicy,
     runtime: ProviderRuntimeConfig,
     payload_limits: crate::http::ResponsePayloadLimits,
+    raw_log: crate::raw_log::RawLogOptions,
 }
 
 fn merge_model_info(mut upstream: ModelInfo) -> ModelInfo {
@@ -222,7 +223,13 @@ impl OpenAiProvider {
             request_policy,
             runtime,
             payload_limits,
+            raw_log: crate::raw_log::RawLogOptions::default(),
         })
+    }
+
+    pub fn with_raw_log(mut self, raw_log: crate::raw_log::RawLogOptions) -> Self {
+        self.raw_log = raw_log;
+        self
     }
 
     async fn chat_via_completions(
@@ -234,6 +241,9 @@ impl OpenAiProvider {
         let url = format!("{}/chat/completions", self.base_url);
 
         log_request_observability("openai", "/chat/completions", &body, None);
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let upstream_request =
             apply_runtime_request_config(self.client.post(&url), &self.runtime)?.json(&body);
@@ -246,11 +256,12 @@ impl OpenAiProvider {
 
         if request.stream {
             Ok(
-                crate::chat_completions::stream_openai_response_with_marker_mode_and_observer(
+                crate::chat_completions::stream_openai_response_with_marker_mode_observer_and_raw_log(
                     response,
                     marker_mode_from_request(&request),
                     observer,
                     self.payload_limits.max_sse_frame_bytes,
+                    self.raw_log.raw_sse_events.then(|| self.id.clone()),
                 ),
             )
         } else {
@@ -324,6 +335,9 @@ impl OpenAiProvider {
         let url = format!("{}/responses", self.base_url);
 
         log_request_observability("openai", "/responses", &body, None);
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let upstream_request =
             apply_runtime_request_config(self.client.post(&url), &self.runtime)?.json(&body);
@@ -335,13 +349,25 @@ impl OpenAiProvider {
         }
 
         if request.stream {
+            let raw_sse_events = self.raw_log.raw_sse_events;
+            let provider_id = self.id.clone();
             Ok(
-                crate::responses::stream_responses_response_with_context_and_provider_observer(
+                crate::responses::stream_responses_response_with_context_and_observer(
                     response,
                     marker_mode_from_request(&request),
                     correlation,
-                    observer,
                     self.payload_limits.max_sse_frame_bytes,
+                    move |event| {
+                        if raw_sse_events {
+                            crate::raw_log::log_raw_sse_event(
+                                &provider_id,
+                                "/responses",
+                                None,
+                                event,
+                            );
+                        }
+                        crate::responses::notify_stream_metadata(observer.as_ref(), event);
+                    },
                 ),
             )
         } else {
@@ -424,6 +450,9 @@ impl Provider for OpenAiProvider {
         }
         let url = format!("{}/responses", self.base_url);
         log_request_observability("openai", "/responses", &body, None);
+        if self.raw_log.raw_api_payloads {
+            crate::raw_log::log_raw_api_payload("upstream_request", &self.id, &url, None, &body);
+        }
 
         let upstream_request =
             apply_runtime_request_config(self.client.post(&url).headers(headers), &self.runtime)?
@@ -436,10 +465,17 @@ impl Provider for OpenAiProvider {
         }
 
         let headers = response.headers().clone();
-        let stream = crate::responses::stream_native_responses_response_with_provider_observer(
+        let raw_sse_events = self.raw_log.raw_sse_events;
+        let provider_id = self.id.clone();
+        let stream = crate::responses::stream_native_responses_response(
             response,
-            observer,
             self.payload_limits.max_sse_frame_bytes,
+            move |event| {
+                if raw_sse_events {
+                    crate::raw_log::log_raw_sse_event(&provider_id, "/responses", None, event);
+                }
+                crate::responses::notify_stream_metadata(observer.as_ref(), event);
+            },
         );
         Ok(NativeResponsesResponse { headers, stream })
     }
