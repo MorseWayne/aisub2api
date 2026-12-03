@@ -296,6 +296,15 @@ async fn compressed_native_request_retries_identical_json_without_encoding() {
     });
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-codex-turn-state", "review-turn".parse().unwrap());
+    use tracing::instrument::WithSubscriber;
+    // Other parallel tests hit the same HTTP callsites without a subscriber.
+    // Keep both interests registered while tracing caches newly seen callsites.
+    let _silent_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let logs = crate::chatgpt::tests::TestLogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
     let response = provider
         .send_responses_request_with_prompt_too_long_retry_and_headers(
             &mut body,
@@ -312,9 +321,23 @@ async fn compressed_native_request_retries_identical_json_without_encoding() {
             Some(&headers),
             None,
         )
+        .with_subscriber(subscriber)
         .await
         .unwrap();
     assert!(response.status().is_success());
+    let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for message in [
+        "Retrying upstream request after retryable HTTP status",
+        "ChatGPT rejected compressed request",
+        "ChatGPT upstream response headers received",
+    ] {
+        let line = log
+            .lines()
+            .find(|line| line.contains(message))
+            .unwrap_or_else(|| panic!("missing {message} in fixture logs: {log}"));
+        assert!(line.contains("request_id=1 "));
+        assert!(line.contains("attempt_elapsed_ms="));
+    }
     assert_eq!(
         *fixture.requests.lock().await,
         [body.clone(), body.clone(), body]

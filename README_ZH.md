@@ -709,6 +709,7 @@ for await (const event of stream) {
 - `diagnostics` 按结束原因和错误类型聚合错误请求，方便定位 auth、rate limit、stream 等问题。
 - `observability.summary` 汇总请求阶段耗时、上游连接耗时、最大事件间隔和 prompt-too-long retry 次数。
 - 原生 ChatGPT `POST /v1/responses` 在 `observability.recent` 和 `observability.stored.recent` 中提供两个字段。`first_content_ms` 从路由开始计时，到首个文本、拒绝内容或工具调用内容进入下游队列为止。没有内容入队时为 `null`。`upstream_submitted_body_bytes` 累计各次上游发送提交的编码后请求体字节，包含重试；一次都未提交时为 0。历史记录和其他路径的两项值均为 `null`。
+- 开启请求观测时，首事件到首内容入队超过 3 秒会产生一条 INFO 日志 `Slow native Responses first content`。按请求明细的 UUID 查 `proxy_request_id`，可看到首内容类型和最长事件间隔的两端（`max_gap_from`、`max_gap_to`、`max_gap_ms`）。ChatGPT Responses 的 HTTP 重试日志用 provider 的 `request_id` 关联，`attempt_elapsed_ms` 仅计本次发送到响应头或传输错误的耗时。采集这些字段可保持 raw 日志关闭。
 - `observability.recent` 记录工具结果载荷的总字节数、最近一次用户输入前的历史结果字节数和最大单项。升级前的 SQLite 行保留为空值。
 - `active_streams` 显示当前未结束的流式请求（仅 request/provider/model/耗时/最后事件类型，不包含 prompt 内容），用于诊断长会话卡住位置。
 - `stored` 是 SQLite 持久化的历史累计，跨重启保留。

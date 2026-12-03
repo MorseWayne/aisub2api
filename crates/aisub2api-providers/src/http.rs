@@ -15,7 +15,7 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::provider::{ProviderError, UpstreamErrorHeader, UpstreamErrorMetadata};
 use aisub2api_config::settings::{
@@ -265,7 +265,8 @@ pub async fn send_upstream_request_with_policy(
     request: reqwest::RequestBuilder,
     policy: UpstreamRequestPolicy,
 ) -> Result<reqwest::Response, ProviderError> {
-    send_upstream_request_with_budget(request, &mut UpstreamRetryBudget::new(policy), || {}).await
+    send_upstream_request_with_budget(request, &mut UpstreamRetryBudget::new(policy), None, || {})
+        .await
 }
 
 /// A request's shared HTTP and pre-output stream retry allowance.
@@ -273,6 +274,7 @@ pub(crate) struct UpstreamRetryBudget {
     policy: UpstreamRequestPolicy,
     attempts: usize,
     connection_attempts: usize,
+    pub(crate) last_attempt_elapsed_ms: u64,
 }
 
 impl UpstreamRetryBudget {
@@ -281,6 +283,7 @@ impl UpstreamRetryBudget {
             policy,
             attempts: 0,
             connection_attempts: 0,
+            last_attempt_elapsed_ms: 0,
         }
     }
 
@@ -308,6 +311,7 @@ impl UpstreamRetryBudget {
 pub(crate) async fn send_upstream_request_with_budget(
     request: reqwest::RequestBuilder,
     budget: &mut UpstreamRetryBudget,
+    request_id: Option<u64>,
     on_buffered_attempt: impl Fn(),
 ) -> Result<reqwest::Response, ProviderError> {
     let policy = budget.policy;
@@ -316,12 +320,17 @@ pub(crate) async fn send_upstream_request_with_budget(
     loop {
         let Some(next_request) = request.try_clone() else {
             budget.attempts += 1;
-            return send_once(request, policy.attempt_timeout).await;
+            let started = Instant::now();
+            let result = send_once(request, policy.attempt_timeout).await;
+            budget.last_attempt_elapsed_ms = started.elapsed().as_millis() as u64;
+            return result;
         };
 
         // Only a valid, replayable request can submit the measured buffered body.
         on_buffered_attempt();
+        let started = Instant::now();
         let detailed = send_once_detailed(next_request, policy.attempt_timeout).await;
+        budget.last_attempt_elapsed_ms = started.elapsed().as_millis() as u64;
         if detailed
             .as_ref()
             .is_err_and(|error| error.connection_failed)
@@ -333,6 +342,8 @@ pub(crate) async fn send_upstream_request_with_budget(
                 return response;
             }
             warn_retrying_upstream_request(
+                request_id,
+                budget.last_attempt_elapsed_ms,
                 budget.connection_attempts,
                 connection_max_attempts,
                 &response,
@@ -368,7 +379,13 @@ pub(crate) async fn send_upstream_request_with_budget(
         {
             return Err(map_upstream_error_body(429, response.headers(), body));
         }
-        warn_retrying_upstream_request(budget.attempts, max_attempts, &response);
+        warn_retrying_upstream_request(
+            request_id,
+            budget.last_attempt_elapsed_ms,
+            budget.attempts,
+            max_attempts,
+            &response,
+        );
         sleep(retry_delay(budget.attempts, response.as_ref().ok(), policy)).await;
     }
 }
@@ -506,18 +523,23 @@ where
 }
 
 fn warn_retrying_upstream_request(
+    request_id: Option<u64>,
+    attempt_elapsed_ms: u64,
     attempt: usize,
     max_attempts: usize,
     response: &Result<reqwest::Response, ProviderError>,
 ) {
     match response {
         Ok(response) => warn!(
+            request_id,
+            attempt_elapsed_ms,
             attempt,
             max_attempts,
             status = response.status().as_u16(),
             "Retrying upstream request after retryable HTTP status"
         ),
         Err(error) => warn!(
+            request_id, attempt_elapsed_ms,
             attempt,
             max_attempts,
             error = %error,

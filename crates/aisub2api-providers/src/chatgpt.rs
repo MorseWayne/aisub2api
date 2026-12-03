@@ -1366,23 +1366,21 @@ impl ChatGptProvider {
 
         let request_builder = apply_runtime_request_config(request_builder, &self.runtime)?;
         let request_builder = request_builder.body(request_body.bytes);
-        let result = match retry_budget {
-            Some(budget) => {
-                send_upstream_request_with_budget(request_builder, budget, || {
-                    if let Some(observer) = submission_observer {
-                        notify_request_metadata_observer(
-                            Some(observer),
-                            ProviderRequestMetadata {
-                                submitted_attempt_body_bytes: Some(body_wire_bytes as u64),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                })
-                .await
-            }
-            None => send_upstream_request_with_policy(request_builder, self.request_policy).await,
-        };
+        let mut owned_retry_budget = UpstreamRetryBudget::new(self.request_policy);
+        let budget = retry_budget.unwrap_or(&mut owned_retry_budget);
+        let result =
+            send_upstream_request_with_budget(request_builder, budget, Some(request_id), || {
+                if let Some(observer) = submission_observer {
+                    notify_request_metadata_observer(
+                        Some(observer),
+                        ProviderRequestMetadata {
+                            submitted_attempt_body_bytes: Some(body_wire_bytes as u64),
+                            ..Default::default()
+                        },
+                    );
+                }
+            })
+            .await;
 
         match &result {
             Ok(response) => {
@@ -1395,6 +1393,7 @@ impl ChatGptProvider {
                     status = response.status().as_u16(),
                     upstream_request_id = upstream_response_id.as_deref().unwrap_or(""),
                     upstream_model_header = upstream_model_header.as_deref().unwrap_or(""),
+                    attempt_elapsed_ms = budget.last_attempt_elapsed_ms,
                     elapsed_ms = elapsed_millis(started_at),
                     "ChatGPT upstream response headers received"
                 );
@@ -1404,6 +1403,7 @@ impl ChatGptProvider {
                     request_id,
                     compact_request,
                     prompt_too_long_attempt,
+                    attempt_elapsed_ms = budget.last_attempt_elapsed_ms,
                     elapsed_ms = elapsed_millis(started_at),
                     error = %error,
                     "ChatGPT upstream request failed before response headers"
@@ -1509,6 +1509,7 @@ impl ChatGptProvider {
                 warn!(
                     request_id = context.request_id,
                     upstream_request_id = upstream_request_id_from_headers(&headers),
+                    attempt_elapsed_ms = retry_budget.last_attempt_elapsed_ms,
                     "ChatGPT rejected compressed request; retrying once with uncompressed JSON"
                 );
                 request_body = prepare_chatgpt_sse_request_body(body, false)?;
@@ -10240,7 +10241,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct TestLogBuffer(Arc<StdMutex<Vec<u8>>>);
+    pub(super) struct TestLogBuffer(pub(super) Arc<StdMutex<Vec<u8>>>);
 
     impl std::io::Write for TestLogBuffer {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

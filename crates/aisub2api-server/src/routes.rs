@@ -26,7 +26,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, broadcast};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::app::{
@@ -529,7 +529,11 @@ pub(crate) async fn execute_responses_request(
         headers: native_responses_request_headers(&headers),
     };
 
-    match provider.responses(request, provider_observer).await {
+    match provider
+        .responses(request, provider_observer)
+        .instrument(tracing::info_span!("native_responses", proxy_request_id = %request_id))
+        .await
+    {
         Ok(NativeResponsesResponse {
             headers: upstream_headers,
             stream,
@@ -1156,6 +1160,73 @@ struct ObservabilityTiming {
     idle_gap_count: u64,
     event_count: u64,
     last_event_at: Option<std::time::Instant>,
+}
+
+/// Keep only the event names needed to explain a slow first content frame.
+#[derive(Default)]
+struct BeforeContentGaps {
+    last: String,
+    longest_from: String,
+    longest_to: String,
+    longest_ms: u64,
+}
+
+impl BeforeContentGaps {
+    fn record(&mut self, event_type: &str, event: &ProviderEvent, gap_ms: u64) {
+        fn type_name(value: &str) -> &str {
+            if !value.is_empty()
+                && value.len() <= 80
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            {
+                value
+            } else {
+                "unknown"
+            }
+        }
+        let longest =
+            !self.last.is_empty() && (self.longest_from.is_empty() || gap_ms > self.longest_ms);
+        if longest {
+            self.longest_from.clone_from(&self.last);
+        }
+        self.last.clear();
+        self.last.push_str(type_name(event_type));
+        if matches!(
+            event_type,
+            "response.output_item.added" | "response.output_item.done"
+        ) && let Some(NativeProviderEvent::OpenAiResponses(native)) = event.native_event()
+            && let Some(item_type) = native.data["item"]["type"].as_str()
+        {
+            self.last.push('/');
+            self.last.push_str(type_name(item_type));
+        }
+        if longest {
+            self.longest_to.clone_from(&self.last);
+            self.longest_ms = gap_ms;
+        }
+    }
+
+    fn log_if_slow(
+        &self,
+        proxy_request_id: &str,
+        model: &str,
+        first_event_ms: u64,
+        first_content_ms: u64,
+    ) {
+        let wait_ms = first_content_ms.saturating_sub(first_event_ms);
+        if wait_ms > 3_000 {
+            info!(
+                proxy_request_id, model,
+                first_event_ms, first_content_ms, wait_ms,
+                first_content_type = %self.last,
+                max_gap_ms = self.longest_ms,
+                max_gap_from = %self.longest_from,
+                max_gap_to = %self.longest_to,
+                "Slow native Responses first content"
+            );
+        }
+    }
 }
 
 fn native_response_has_content(event: &ProviderEvent) -> bool {
@@ -1932,6 +2003,7 @@ async fn stream_leader_response(
         let mut encoder = protocol.stream_encoder();
         let task_start = std::time::Instant::now();
         let mut timing = ObservabilityTiming::default();
+        let mut before_content_gaps = BeforeContentGaps::default();
         let mut usage = TokenUsage::default();
         let mut had_error = false;
         let mut downstream_backpressure = false;
@@ -2012,10 +2084,17 @@ async fn stream_leader_response(
                                     TokioInstant::now() + stream_config.tool_use_terminal_timeout,
                                 );
                             }
+                            let event_type = provider_event_type(&event);
+                            let before_content = observability.as_ref().filter(|ctx|
+                                ctx.native_chatgpt && leader_tx_open && timing.first_content_ms.is_none()
+                            );
+                            if before_content.is_some() {
+                                before_content_gaps.record(&event_type, &event, timing.last_event_gap_ms);
+                            }
                             metrics
                                 .update_active_stream(
                                     &request_id,
-                                    provider_event_type(&event),
+                                    event_type,
                                     tool_use_pending,
                                 )
                                 .await;
@@ -2024,10 +2103,9 @@ async fn stream_leader_response(
                             } else {
                                 Vec::new()
                             };
-                            let first_content = !frames.is_empty()
-                                && timing.first_content_ms.is_none()
-                                && observability.as_ref().is_some_and(|ctx| ctx.native_chatgpt)
-                                && native_response_has_content(&event);
+                            let first_content = before_content.filter(|_|
+                                !frames.is_empty() && native_response_has_content(&event)
+                            );
                             let _ = broadcast_tx.send(InflightEvent::Event(event));
                             if leader_tx_open
                                 && let Err(send_error) = try_send_stream_frames(&sender, frames)
@@ -2038,8 +2116,12 @@ async fn stream_leader_response(
                                     StreamSendError::Full => "downstream_backpressure",
                                     StreamSendError::Closed => "client_disconnected",
                                 };
-                            } else if first_content {
-                                timing.first_content_ms = Some(start.elapsed().as_millis() as u64);
+                            } else if let Some(ctx) = first_content {
+                                let first_content_ms = start.elapsed().as_millis() as u64;
+                                timing.first_content_ms = Some(first_content_ms);
+                                if let Some(first_event_ms) = timing.first_event_ms {
+                                    before_content_gaps.log_if_slow(&ctx.request_id, &ctx.model, first_event_ms, first_content_ms);
+                                }
                             }
                             if !leader_tx_open && broadcast_tx.receiver_count() == 0 {
                                 break;
@@ -3667,6 +3749,71 @@ mod tests {
         drop(event_tx);
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct BufferWriter(pub(super) Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn slow_content_summary_reports_only_the_longest_event_gap_and_content_type() {
+        let mut gaps = BeforeContentGaps::default();
+        for (kind, item, gap_ms) in [
+            ("response.created", "", 0),
+            ("response.output_item.added", "reasoning", 1),
+            ("response.reasoning_summary_part.added", "", 2_900),
+            ("response.output_item.added", "function_call", 100),
+        ] {
+            let event = ProviderEvent::openai_responses(
+                SseEvent {
+                    event: kind.into(),
+                    data: json!({"type":kind,"item":{"type":item,"name":"private-name"},
+                             "delta":"private-content"}),
+                },
+                vec![],
+            );
+            gaps.record(kind, &event, gap_ms);
+        }
+        let buffer = BufferWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            gaps.log_if_slow("fast", "test-model", 500, 3_500);
+            gaps.log_if_slow("slow", "test-model", 500, 3_501);
+        });
+        let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        for field in [
+            "slow",
+            "wait_ms=3001",
+            "max_gap_ms=2900",
+            "max_gap_from=response.output_item.added/reasoning",
+            "max_gap_to=response.reasoning_summary_part.added",
+            "first_content_type=response.output_item.added/function_call",
+        ] {
+            assert!(log.contains(field), "missing {field}");
+        }
+        assert!(!log.contains("private-"));
     }
 
     #[tokio::test]
@@ -5698,27 +5845,7 @@ fn native_stream_failure_keeps_structured_code_without_a_body_preview() {
 
 #[test]
 fn native_responses_downstream_raw_payload_logging_respects_flag() {
-    #[derive(Clone, Default)]
-    struct BufferWriter(Arc<StdMutex<Vec<u8>>>);
-
-    impl std::io::Write for BufferWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
-        type Writer = BufferWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
+    use tests::BufferWriter;
 
     struct StaticNativeProvider;
 
