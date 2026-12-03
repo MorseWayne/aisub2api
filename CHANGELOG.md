@@ -1,5 +1,11 @@
 # Changelog
 
+## v6.0.15 - 2026-12-04
+
+### Changed
+
+- ChatGPT `gpt-6.2-sol` and `gpt-6.2-astra` now default to the Full Responses lane under `responses_lite = "auto"`, enabling parallel tool calls without per-model configuration while continuing to respect explicit client restrictions and user lane overrides.
+
 ## v6.0.14 - 2026-12-03
 
 ### Added
