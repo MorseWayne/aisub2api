@@ -292,7 +292,7 @@ random markers from the start, middle, and end of each input. This establishes
 a working input size for that account. Claude Code's virtual 1M mode also
 reserves room for compaction and applies the account catalog's input thresholds.
 
-Both GPT-6.2 models use the catalog's Lite hint and map Ultra to an upstream `xhigh` effort.
+Both GPT-6.2 models default to Full under `responses_lite = "auto"` and map Ultra to an upstream `xhigh` effort.
 Service tiers are sent only when requested or configured; an explicit `flex`
 tier is retained even when the catalog omits it. Flex capacity failures return
 503 with `x-should-retry: false` before streaming begins.
@@ -330,8 +330,9 @@ before enabling Full for particular models.
 
 Upgrading enables startup recovery and error diagnostics automatically; no token
 migration or Claude Code environment changes are required for these fixes.
-With the default `responses_lite = "auto"`, `gpt-5.6-sol`, `gpt-6.1-sol`, and
-`gpt-6-astra` use Full, while `gpt-6-luna` uses Lite. No per-model configuration
+With the default `responses_lite = "auto"`, `gpt-5.6-sol`, `gpt-6.1-sol`,
+`gpt-6-astra`, `gpt-6.2-sol`, and `gpt-6.2-astra` use Full, while `gpt-6-luna`
+uses Lite. No per-model configuration
 is required for these defaults. Other models retain their catalog-based lane
 selection. Full permits parallel tools while respecting the model's parallel
 capability and explicit client restrictions; it does not force the model to batch.

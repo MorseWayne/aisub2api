@@ -384,7 +384,9 @@ fn default_chatgpt_responses_lite(model: &str) -> Option<bool> {
     // Only models verified on the Full lane override the upstream lane hint.
     // Keep the raw catalog intact; explicit user choices still take precedence.
     match model {
-        "gpt-5.6-sol" | "gpt-6.1-sol" | "gpt-6-astra" => Some(false),
+        "gpt-5.6-sol" | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" => {
+            Some(false)
+        }
         "gpt-6-luna" => Some(true),
         _ => None,
     }

@@ -295,8 +295,8 @@ ChatGPT provider 会优先通过 OAuth 从 Codex `/models` 获取在线模型目
 | `gpt-6-luna` | 可选轻量模型 | 872k | `low`…`max` | Lite |
 | `gpt-6.1-sol` | 可选通用模型 | 872k | `low`…`ultra` | Full |
 | `gpt-6.1-terra` | 可选通用模型 | 872k | `low`…`ultra` | Lite（跟随目录） |
-| `gpt-6.2-sol` | 可选通用模型 | 872k | `low`…`ultra` | Lite（跟随目录） |
-| `gpt-6.2-astra` | 可选高级模型 | 872k | `low`…`ultra` | Lite（跟随目录） |
+| `gpt-6.2-sol` | 可选通用模型 | 872k | `low`…`ultra` | Full |
+| `gpt-6.2-astra` | 可选高级模型 | 872k | `low`…`ultra` | Full |
 
 2026 年 12 月 3 日，以上十款模型在同一 ChatGPT 订阅账号上通过原生 Responses 请求各处理了至少 872,059 个输入 tokens，并正确读回开头、中间和结尾的随机标记。该数值是已验证的输入下限。
 
@@ -306,7 +306,7 @@ ChatGPT provider 会优先通过 OAuth 从 Codex `/models` 获取在线模型目
 
 升级后，ChatGPT Messages SSE 的输出前 overload 恢复、Anthropic 错误类型和 request ID 保留自动生效，无需迁移 token 或手工添加 Claude Code 环境变量。恢复窗口最多 5 秒，累计达到 64 个事件或 256 KiB 时交付；HTTP 和 SSE 共用重试次数，文本、thinking、工具调用或未知事件交付后不再透明重放。原生 Responses 和 WebSocket 保留现有恢复行为。
 
-默认 `responses_lite = "auto"` 时，`gpt-5.6-sol`、`gpt-6.1-sol`、`gpt-6-astra` 自动选择 Full，`gpt-6-luna` 选择 Lite，无需手写逐模型配置；其他模型继续按在线目录或内置回退判断。Full 允许并行，仍尊重上游的并行能力和客户端显式限制，不强制模型每轮合并调用。
+默认 `responses_lite = "auto"` 时，`gpt-5.6-sol`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6.2-sol`、`gpt-6.2-astra` 自动选择 Full，`gpt-6-luna` 选择 Lite，无需手写逐模型配置；其他模型继续按在线目录或内置回退判断。Full 允许并行，仍尊重上游的并行能力和客户端显式限制，不强制模型每轮合并调用。
 
 用户显式配置仍然优先。例如，要把 Astra 改回 Lite：
 

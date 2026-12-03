@@ -9,6 +9,8 @@ async fn default_lane_policy_applies_without_overrides_and_precedes_remote_lane_
         ("gpt-5.6-sol", false),
         ("gpt-6.1-sol", false),
         ("gpt-6-astra", false),
+        ("gpt-6.2-sol", false),
+        ("gpt-6.2-astra", false),
         ("gpt-6-luna", true),
     ];
     for online_catalog in [false, true] {
@@ -64,6 +66,10 @@ async fn default_lane_policy_applies_without_overrides_and_precedes_remote_lane_
             let mut native = json!({"model": model, "input": "hi", "parallel_tool_calls": true});
             normalize_chatgpt_native_responses_body(&mut native, decision.is_enabled());
             assert_eq!(native["parallel_tool_calls"], !lite);
+            let mut explicit_false =
+                json!({"model": model, "input": "hi", "parallel_tool_calls": false});
+            normalize_chatgpt_native_responses_body(&mut explicit_false, decision.is_enabled());
+            assert_eq!(explicit_false["parallel_tool_calls"], false);
         }
     }
 }
@@ -79,7 +85,12 @@ async fn default_lane_policy_respects_user_choices_and_leaves_other_models_on_au
         },
     );
     assert!(!provider.responses_lite_decision("gpt-5.6-sol").is_enabled());
-    for (model, lite) in [("gpt-5.6-sol", true), ("gpt-6-luna", false)] {
+    for (model, lite) in [
+        ("gpt-5.6-sol", true),
+        ("gpt-6.2-sol", true),
+        ("gpt-6.2-astra", true),
+        ("gpt-6-luna", false),
+    ] {
         provider.chatgpt_config.model_capabilities.insert(
             model.into(),
             ChatGptModelCapabilityOverride {
@@ -156,8 +167,8 @@ async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
         ("gpt-6-luna", true, "max"),
         ("gpt-6.1-sol", false, "max"),
         ("gpt-6.1-terra", true, "max"),
-        ("gpt-6.2-sol", true, "xhigh"),
-        ("gpt-6.2-astra", true, "xhigh"),
+        ("gpt-6.2-sol", false, "xhigh"),
+        ("gpt-6.2-astra", false, "xhigh"),
     ] {
         let mut request: MessagesRequest = serde_json::from_value(json!({
             "model": model, "messages":[{"role":"user","content":"hi"}],
