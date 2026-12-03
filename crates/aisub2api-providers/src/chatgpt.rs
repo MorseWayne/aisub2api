@@ -81,7 +81,7 @@ const CHATGPT_SSE_REQUEST_ZSTD_LEVEL: i32 = 3;
 pub const CLAUDE_CODE_CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
 pub const VIRTUAL_CONTEXT_1M_EXTRA_KEY: &str = "_aisub2api_virtual_context_1m";
 pub const CLAUDE_CODE_DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
-const CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW: u32 = 872_000;
+const CHATGPT_DEFAULT_CONTEXT_WINDOW: u32 = 872_000;
 const CLAUDE_CODE_COMPACT_SUMMARY_OUTPUT_RESERVE: u32 = 20_000;
 const CLAUDE_CODE_AUTO_COMPACT_BUFFER: u32 = 13_000;
 const CHATGPT_MEDIA_ESTIMATED_TOKENS: u64 = 2_000;
@@ -3911,7 +3911,7 @@ struct ChatGptModelSpec {
 const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     ChatGptModelSpec {
         model_id: "gpt-5.6-sol",
-        context_window: CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3919,7 +3919,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-5.6-terra",
-        context_window: CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3927,17 +3927,15 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-5.6-luna",
-        context_window: CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
         service_tiers: &["priority"],
     },
-    // Codex 0d46c252b models.json: use the default backend window, not the
-    // public OpenAI API limit or the optional expanded max_context_window.
     ChatGptModelSpec {
         model_id: "gpt-6-astra",
-        context_window: 272_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3945,7 +3943,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6-sol",
-        context_window: 272_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3953,7 +3951,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6-luna",
-        context_window: 272_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
@@ -3961,7 +3959,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.1-sol",
-        context_window: 500_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3969,7 +3967,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.1-terra",
-        context_window: 500_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3977,7 +3975,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.2-sol",
-        context_window: 500_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -3985,7 +3983,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.2-astra",
-        context_window: 272_000,
+        context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -4100,26 +4098,31 @@ fn chatgpt_catalog_model_from_remote(
 }
 
 fn chatgpt_remote_context_window(model: &ChatGptRemoteModel) -> Option<u32> {
-    // The Codex catalog exposes the currently active 272K window separately from
-    // the GPT-5.6 model's supported 872K maximum. The proxy's default is the
-    // larger supported window; explicit model_capabilities overrides still win.
-    let windows = if model.slug.starts_with("gpt-5.6") {
-        [model.max_context_window, model.context_window]
-    } else {
-        [model.context_window, model.max_context_window]
-    };
+    // Built-in models have been verified at the expanded subscription window.
+    // GPT-5.6 variants historically use the catalog maximum as well.
+    let windows =
+        if model.slug.starts_with("gpt-5.6") || builtin_chatgpt_model_spec(&model.slug).is_some() {
+            [model.max_context_window, model.context_window]
+        } else {
+            [model.context_window, model.max_context_window]
+        };
     windows
         .into_iter()
         .flatten()
-        .find_map(|window| u32::try_from(window).ok())
+        .filter_map(|window| u32::try_from(window).ok())
+        .find(|window| *window > 0)
 }
 
-fn chatgpt_model_info(model_id: &str, config: &ChatGptProviderConfig) -> Option<ModelInfo> {
-    let model_id = normalize_chatgpt_model_id(model_id);
+fn builtin_chatgpt_model_spec(model_id: &str) -> Option<ChatGptModelSpec> {
     CHATGPT_MODEL_SPECS
         .iter()
         .copied()
         .find(|spec| spec.model_id == model_id)
+}
+
+fn chatgpt_model_info(model_id: &str, config: &ChatGptProviderConfig) -> Option<ModelInfo> {
+    let model_id = normalize_chatgpt_model_id(model_id);
+    builtin_chatgpt_model_spec(model_id)
         .map(|spec| {
             let capability = config.model_capabilities.get(spec.model_id);
             chatgpt_model_info_from_spec(spec, capability)
@@ -5371,7 +5374,7 @@ mod tests {
         for model in [sol, terra, luna] {
             assert_eq!(
                 model.capabilities.limits.context_window,
-                Some(CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW)
+                Some(CHATGPT_DEFAULT_CONTEXT_WINDOW)
             );
             assert!(model.capabilities.modalities.input.image.is_supported());
             let responses = model
@@ -5409,7 +5412,7 @@ mod tests {
     async fn astra_catalog_retains_codex_metadata_while_default_requests_use_full() {
         let provider = test_chatgpt_provider("http://127.0.0.1:1/responses".to_string()).await;
         let model = provider.model_info("gpt-6-astra").unwrap();
-        assert_eq!(model.capabilities.limits.context_window, Some(272_000));
+        assert_eq!(model.capabilities.limits.context_window, Some(872_000));
         let decision = provider.responses_lite_decision("gpt-6-astra");
         assert!(!decision.is_enabled());
         let remote: ChatGptRemoteModel = serde_json::from_value(json!({
@@ -5422,7 +5425,7 @@ mod tests {
         let catalog = chatgpt_catalog_model_from_remote(remote, &provider.chatgpt_config);
         assert_eq!(
             catalog.info.capabilities.limits.context_window,
-            Some(272_000)
+            Some(872_000)
         );
         assert!(catalog.responses_lite);
         assert_eq!(catalog.visibility.as_deref(), Some("list"));
@@ -5549,30 +5552,34 @@ mod tests {
     }
 
     #[test]
-    fn remote_gpt_56_catalog_defaults_to_supported_max_context_window() {
-        let remote: ChatGptRemoteModel = serde_json::from_value(json!({
-            "slug": "gpt-5.6-sol",
-            "context_window": 272000,
-            "max_context_window": 872000
-        }))
-        .unwrap();
-
-        let catalog = chatgpt_catalog_model_from_remote(remote, &ChatGptProviderConfig::default());
-
+    fn remote_catalog_selects_the_supported_window_for_builtin_models() {
+        let window = |slug: &str, active: Option<i64>, maximum: Option<i64>| {
+            let remote = serde_json::from_value(json!({
+                "slug": slug, "context_window": active, "max_context_window": maximum
+            }))
+            .unwrap();
+            chatgpt_remote_context_window(&remote)
+        };
+        for spec in CHATGPT_MODEL_SPECS {
+            assert_eq!(
+                window(spec.model_id, Some(272_000), Some(872_000)),
+                Some(872_000),
+                "{}",
+                spec.model_id
+            );
+        }
+        assert_eq!(window("gpt-6.2-sol", Some(500_000), None), Some(500_000));
+        assert_eq!(window("gpt-6.2-sol", Some(500_000), Some(0)), Some(500_000));
         assert_eq!(
-            catalog.info.capabilities.limits.context_window,
-            Some(CHATGPT_GPT_56_DEFAULT_CONTEXT_WINDOW)
+            window("gpt-6.2-astra", Some(272_000), Some(640_000)),
+            Some(640_000)
         );
-
-        let remote: ChatGptRemoteModel = serde_json::from_value(json!({
-            "slug": "gpt-5.5",
-            "context_window": 272000,
-            "max_context_window": 872000
-        }))
-        .unwrap();
-        let catalog = chatgpt_catalog_model_from_remote(remote, &ChatGptProviderConfig::default());
         assert_eq!(
-            catalog.info.capabilities.limits.context_window,
+            window("gpt-5.6-custom", Some(272_000), Some(872_000)),
+            Some(872_000)
+        );
+        assert_eq!(
+            window("gpt-6-future", Some(272_000), Some(872_000)),
             Some(272_000)
         );
     }

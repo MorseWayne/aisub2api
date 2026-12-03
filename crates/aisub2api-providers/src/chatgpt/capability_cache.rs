@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const DEFAULT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -157,7 +157,16 @@ fn load_cache() -> Option<CapabilityCache> {
 }
 
 fn load_cache_from_path(path: &Path) -> Option<CapabilityCache> {
-    let cache: CapabilityCache = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let mut cache: CapabilityCache = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    if cache.version == 2 {
+        // V2 stored only the selected window. For built-ins other than GPT-5.6
+        // that was the active window, so their catalog maximum must be refreshed.
+        cache.entries.retain(|entry| {
+            entry.model_id.starts_with("gpt-5.6")
+                || super::builtin_chatgpt_model_spec(&entry.model_id).is_none()
+        });
+        cache.version = CACHE_VERSION;
+    }
     (cache.version == CACHE_VERSION).then_some(cache)
 }
 
@@ -304,7 +313,25 @@ mod tests {
         assert_eq!(loaded.entries[0].identity_hash, "hash-only");
         assert_eq!(loaded.entries[0].context_window, 372_000);
         assert!(!fs::read_to_string(&path).unwrap().contains("raw-account"));
-        let mut legacy = serde_json::to_value(&cache).unwrap();
+        let mut v2 = cache;
+        v2.version = 2;
+        for model_id in ["gpt-6.2-astra", "gpt-6.1-terra", "custom"] {
+            let mut entry = v2.entries[0].clone();
+            entry.model_id = model_id.to_string();
+            v2.entries.push(entry);
+        }
+        write_cache_atomically(&path, &v2).unwrap();
+        let migrated = load_cache_from_path(&path).unwrap();
+        assert_eq!(migrated.version, CACHE_VERSION);
+        assert_eq!(
+            migrated
+                .entries
+                .iter()
+                .map(|entry| entry.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["gpt-5.6-luna", "custom"]
+        );
+        let mut legacy = serde_json::to_value(&v2).unwrap();
         legacy["version"] = serde_json::json!(1);
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(

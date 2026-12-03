@@ -151,13 +151,13 @@ async fn default_lane_policy_respects_user_choices_and_leaves_other_models_on_au
 #[tokio::test]
 async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
     let provider = tests::test_chatgpt_provider("http://127.0.0.1:1/responses".to_string()).await;
-    for (model, context_window, expected_lite, expected_effort) in [
-        ("gpt-6-sol", 272_000, true, "max"),
-        ("gpt-6-luna", 272_000, true, "max"),
-        ("gpt-6.1-sol", 500_000, false, "max"),
-        ("gpt-6.1-terra", 500_000, true, "max"),
-        ("gpt-6.2-sol", 500_000, true, "xhigh"),
-        ("gpt-6.2-astra", 272_000, true, "xhigh"),
+    for (model, expected_lite, expected_effort) in [
+        ("gpt-6-sol", true, "max"),
+        ("gpt-6-luna", true, "max"),
+        ("gpt-6.1-sol", false, "max"),
+        ("gpt-6.1-terra", true, "max"),
+        ("gpt-6.2-sol", true, "xhigh"),
+        ("gpt-6.2-astra", true, "xhigh"),
     ] {
         let mut request: MessagesRequest = serde_json::from_value(json!({
             "model": model, "messages":[{"role":"user","content":"hi"}],
@@ -198,10 +198,7 @@ async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
         assert_eq!(body["parallel_tool_calls"], !expected_lite);
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
-        assert_eq!(
-            info.capabilities.limits.context_window,
-            Some(context_window)
-        );
+        assert_eq!(info.capabilities.limits.context_window, Some(872_000));
         assert!(body.get("service_tier").is_none());
     }
 }
