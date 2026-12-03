@@ -1,5 +1,19 @@
 # Changelog
 
+## v6.0.13 - 2026-12-03
+
+### Changed
+
+- The ten built-in ChatGPT subscription models now use an 872,000-token fallback window. Online discovery prefers the account catalog's `max_context_window` for these models. Explicit per-model overrides take precedence. Upgrading refreshes the seven GPT-6 series entries that could retain smaller windows in the v2 cache.
+
+### Added
+
+- Native ChatGPT Responses metrics now record time to first content and the encoded HTTP request bytes submitted across upstream attempts. Both metrics are available through the admin API.
+
+### Fixed
+
+- Config hot reload now picks up the latest TUI save across rapid edits and atomic file replacements. Log filters update on reload, and the TUI reports whether the running server applied the saved settings or requires a restart.
+
 ## v6.0.12 - 2026-12-02
 
 ### Fixed

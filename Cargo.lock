@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "aisub2api-cli"
-version = "6.0.12"
+version = "6.0.13"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "aisub2api-config"
-version = "6.0.12"
+version = "6.0.13"
 dependencies = [
  "dirs",
  "serde",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "aisub2api-core"
-version = "6.0.12"
+version = "6.0.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "aisub2api-providers"
-version = "6.0.12"
+version = "6.0.13"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "aisub2api-server"
-version = "6.0.12"
+version = "6.0.13"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
