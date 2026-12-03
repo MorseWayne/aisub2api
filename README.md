@@ -108,11 +108,16 @@ After a TUI save, the server confirms which configuration it applied. The log le
 ### Local Maintenance
 
 ```bash
+aisub2api update --check             # Compare installed and latest stable versions; make no changes
+aisub2api update                     # Verify and install the official release for this executable
 aisub2api logs                       # Stream the active log file in real time
 aisub2api logs --file /path/app.log  # Stream a specific log file
 aisub2api clean --yes                # Clear local logs and metrics.db (stop the server first, or pass --force)
 ```
 
+Update checks GitHub Releases, never downgrades, and verifies the archive against the release's SHA-256 manifest before replacing the executable you invoked. Run the **installed** binary, not `cargo run`, to update an installation. The install directory must be writable. If an older CLI doesn't recognize `update`, install a release containing this command once using your usual installer.
+
+Only a healthy, identifiable Linux `server start --daemon` instance of **this installation** is automatically stopped and started again. If the new daemon fails its health check, the updater attempts to restore the old executable and service and reports the outcome. A stopped service stays stopped. For foreground servers, external service managers, macOS/Windows, or a daemon whose ownership cannot be verified, restart it yourself; reopen any running TUI. No credentials, configuration, or usage database are included in the update.
 
 ### TUI Configuration
 

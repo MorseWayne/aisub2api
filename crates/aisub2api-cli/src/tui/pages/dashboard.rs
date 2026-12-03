@@ -546,26 +546,26 @@ fn push_rate_limit_rows(
             }
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("   {:<18}", truncate_name(provider_id, 16)),
+                    format!("   {:<16}", truncate_name(provider_id, 16)),
+                    Style::default().fg(theme::FG),
+                ),
+                Span::styled(
+                    format!(
+                        " 5h left {:>6}",
+                        format_remaining_quota(snapshot.primary.as_ref())
+                    ),
+                    Style::default().fg(theme::FG),
+                ),
+                Span::styled(
+                    format!(
+                        " weekly left {:>6}",
+                        format_remaining_quota(snapshot.secondary.as_ref())
+                    ),
                     Style::default().fg(theme::FG),
                 ),
                 Span::styled(
                     format!(" {:<14}", truncate_name(&rate_limit_label(snapshot), 12)),
                     Style::default().fg(theme::ACCENT2),
-                ),
-                Span::styled(
-                    format!(
-                        " 5h {:>7}",
-                        format_rate_limit_window(snapshot.primary.as_ref())
-                    ),
-                    Style::default().fg(theme::FG),
-                ),
-                Span::styled(
-                    format!(
-                        " weekly {:>7}",
-                        format_rate_limit_window(snapshot.secondary.as_ref())
-                    ),
-                    Style::default().fg(theme::FG),
                 ),
                 Span::styled(
                     format!(" {}", format_rate_limit_extra(snapshot)),
@@ -585,10 +585,11 @@ fn rate_limit_label(snapshot: &RateLimitSnapshot) -> String {
         .unwrap_or_else(|| "codex".to_string())
 }
 
-fn format_rate_limit_window(window: Option<&RateLimitWindow>) -> String {
+fn format_remaining_quota(window: Option<&RateLimitWindow>) -> String {
     window
-        .map(|window| format!("{:>5.1}%", window.used_percent))
-        .unwrap_or_else(|| "-".to_string())
+        .filter(|window| window.used_percent.is_finite())
+        .map(|window| format!("{:.1}%", 100.0 - window.used_percent.clamp(0.0, 100.0)))
+        .unwrap_or_else(|| "—".to_string())
 }
 
 fn format_rate_limit_extra(snapshot: &RateLimitSnapshot) -> String {
@@ -843,6 +844,26 @@ fn format_number(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_windows_show_remaining_percent_or_dash() {
+        for (used_percent, expected) in [
+            (0.0, "100.0%"),
+            (80.0, "20.0%"),
+            (12.5, "87.5%"),
+            (100.0, "0.0%"),
+            (110.0, "0.0%"),
+            (-1.0, "100.0%"),
+            (f64::NAN, "—"),
+        ] {
+            let window = RateLimitWindow {
+                used_percent,
+                ..Default::default()
+            };
+            assert_eq!(format_remaining_quota(Some(&window)), expected);
+        }
+        assert_eq!(format_remaining_quota(None), "—");
+    }
 
     #[test]
     fn rate_limit_extra_labels_stream_event_source() {

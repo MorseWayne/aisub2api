@@ -10,6 +10,7 @@ use colored::Colorize;
 mod claude_config;
 mod logging;
 mod tui;
+mod update;
 
 const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 const SERVER_STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -30,6 +31,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Update this executable from the latest stable GitHub release
+    Update {
+        /// Only compare versions; do not download, install, or restart anything
+        #[arg(long)]
+        check: bool,
+    },
     /// Provider management
     Provider {
         #[command(subcommand)]
@@ -167,6 +174,14 @@ enum ServerAction {
 
 fn main() {
     let cli = Cli::parse();
+    // A read-only version check must not migrate state, create logs, or start Tokio.
+    if let Commands::Update { check } = cli.command {
+        if let Err(e) = update::run(check) {
+            eprintln!("Update failed: {e:#}");
+            process::exit(1);
+        }
+        return;
+    }
     migrate_legacy_state_or_exit();
 
     // Handle daemon mode before tokio runtime starts (Unix only)
@@ -222,6 +237,7 @@ async fn async_main(cli: Cli) {
     }
 
     match cli.command {
+        Commands::Update { .. } => unreachable!("updates run before application startup"),
         Commands::Provider { action } => handle_provider(action).await,
         Commands::Config { action } => handle_config(action).await,
         Commands::Server { action } => handle_server(action).await,
