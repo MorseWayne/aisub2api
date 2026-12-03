@@ -265,7 +265,7 @@ pub async fn send_upstream_request_with_policy(
     request: reqwest::RequestBuilder,
     policy: UpstreamRequestPolicy,
 ) -> Result<reqwest::Response, ProviderError> {
-    send_upstream_request_with_budget(request, &mut UpstreamRetryBudget::new(policy)).await
+    send_upstream_request_with_budget(request, &mut UpstreamRetryBudget::new(policy), || {}).await
 }
 
 /// A request's shared HTTP and pre-output stream retry allowance.
@@ -308,6 +308,7 @@ impl UpstreamRetryBudget {
 pub(crate) async fn send_upstream_request_with_budget(
     request: reqwest::RequestBuilder,
     budget: &mut UpstreamRetryBudget,
+    on_buffered_attempt: impl Fn(),
 ) -> Result<reqwest::Response, ProviderError> {
     let policy = budget.policy;
     let max_attempts = policy.max_attempts();
@@ -318,6 +319,8 @@ pub(crate) async fn send_upstream_request_with_budget(
             return send_once(request, policy.attempt_timeout).await;
         };
 
+        // Only a valid, replayable request can submit the measured buffered body.
+        on_buffered_attempt();
         let detailed = send_once_detailed(next_request, policy.attempt_timeout).await;
         if detailed
             .as_ref()

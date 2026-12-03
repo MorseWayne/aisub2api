@@ -129,6 +129,11 @@ fn ensure_request_observability_columns(conn: &Connection) -> rusqlite::Result<(
             "request_largest_tool_result_bytes",
             "request_largest_tool_result_bytes INTEGER",
         ),
+        ("first_content_ms", "first_content_ms INTEGER"),
+        (
+            "upstream_submitted_body_bytes",
+            "upstream_submitted_body_bytes INTEGER",
+        ),
         ("transport", "transport TEXT"),
         ("websocket_reused", "websocket_reused INTEGER"),
         ("continuation_used", "continuation_used INTEGER"),
@@ -235,6 +240,8 @@ fn rebuild_request_observability_schema(conn: &Connection) -> rusqlite::Result<(
             upstream_connect_ms INTEGER NOT NULL DEFAULT 0,
             stream_duration_ms INTEGER NOT NULL DEFAULT 0,
             first_event_ms INTEGER,
+            first_content_ms INTEGER,
+            upstream_submitted_body_bytes INTEGER,
             last_event_gap_ms INTEGER NOT NULL DEFAULT 0,
             max_event_gap_ms INTEGER NOT NULL DEFAULT 0,
             idle_gap_count INTEGER NOT NULL DEFAULT 0,
@@ -487,8 +494,9 @@ impl MetricsStore {
                 prompt_too_long_original_body_bytes, prompt_too_long_shrunk_body_bytes,
                 prompt_too_long_dropped_items, request_messages, request_content_blocks,
                 request_tool_results, request_text_bytes, request_tool_result_bytes,
-                request_history_tool_result_bytes, request_largest_tool_result_bytes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53)",
+                request_history_tool_result_bytes, request_largest_tool_result_bytes,
+                first_content_ms, upstream_submitted_body_bytes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55)",
             rusqlite::params![
                 ev.request_id,
                 ev.provider,
@@ -545,6 +553,8 @@ impl MetricsStore {
                 ev.request_tool_result_bytes.map(|value| value as i64),
                 ev.request_history_tool_result_bytes.map(|value| value as i64),
                 ev.request_largest_tool_result_bytes.map(|value| value as i64),
+                ev.first_content_ms,
+                ev.upstream_submitted_body_bytes,
             ],
         ),
     }
@@ -716,7 +726,8 @@ fn load_request_observability(conn: &Connection) -> RequestObservabilityStored {
                 prompt_too_long_original_body_bytes, prompt_too_long_shrunk_body_bytes,
                 prompt_too_long_dropped_items, request_messages, request_content_blocks,
                 request_tool_results, request_text_bytes, request_tool_result_bytes,
-                request_history_tool_result_bytes, request_largest_tool_result_bytes
+                request_history_tool_result_bytes, request_largest_tool_result_bytes,
+                first_content_ms, upstream_submitted_body_bytes
          FROM request_observability_events
          ORDER BY id DESC
          LIMIT 20",
@@ -733,6 +744,8 @@ fn request_observability_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<RequestObservabilityEvent> {
     Ok(RequestObservabilityEvent {
+        first_content_ms: row.get(53)?,
+        upstream_submitted_body_bytes: row.get(54)?,
         request_id: row.get(0)?,
         provider: row.get(1)?,
         initiator: row.get(2)?,
@@ -1075,6 +1088,8 @@ mod tests {
             upstream_connect_ms,
             stream_duration_ms: total_latency_ms.saturating_sub(upstream_connect_ms),
             first_event_ms: Some(25),
+            first_content_ms: Some(31),
+            upstream_submitted_body_bytes: Some(92),
             last_event_gap_ms: 7,
             max_event_gap_ms: 45,
             idle_gap_count: 1,
@@ -1166,6 +1181,8 @@ mod tests {
         );
         assert_eq!(stored.recent[0].request_body_bytes, 1_000);
         assert_eq!(stored.recent[0].upstream_send_body_bytes, 120);
+        assert_eq!(stored.recent[0].first_content_ms, Some(31));
+        assert_eq!(stored.recent[0].upstream_submitted_body_bytes, Some(92));
         assert_eq!(stored.recent[0].continuation_saved_bytes, 880);
         assert_eq!(stored.recent[0].responses_lite, Some(true));
         assert_eq!(stored.recent[0].prompt_cache_key_present, Some(true));
@@ -1287,6 +1304,8 @@ mod tests {
         assert_eq!(event.websocket_reused, None);
         assert_eq!(event.request_body_bytes, 0);
         assert_eq!(event.upstream_send_body_bytes, 0);
+        assert_eq!(event.first_content_ms, None);
+        assert_eq!(event.upstream_submitted_body_bytes, None);
         assert_eq!(event.continuation_saved_bytes, 0);
         assert_eq!(event.responses_lite, None);
         assert_eq!(event.prompt_cache_key_present, None);

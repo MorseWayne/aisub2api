@@ -269,7 +269,8 @@ struct ChatGptSseRequestBody {
     content_encoding: Option<&'static str>,
 }
 
-struct ChatGptSseRequestAttempt {
+struct ChatGptSseRequestAttempt<'a> {
+    submission_observer: Option<&'a ProviderRequestObserver>,
     prompt_too_long_attempt: usize,
     body: ChatGptSseRequestBody,
 }
@@ -1240,6 +1241,7 @@ impl ChatGptProvider {
             ChatGptSseRequestAttempt {
                 prompt_too_long_attempt,
                 body: prepare_chatgpt_sse_request_body(body, true)?,
+                submission_observer: None,
             },
             None,
             None,
@@ -1252,7 +1254,7 @@ impl ChatGptProvider {
         body: &Value,
         token: &ChatGptToken,
         context: ChatGptSseRequestContext,
-        attempt: ChatGptSseRequestAttempt,
+        attempt: ChatGptSseRequestAttempt<'_>,
         forwarded_headers: Option<&HeaderMap>,
         retry_budget: Option<&mut UpstreamRetryBudget>,
     ) -> Result<Response, ProviderError> {
@@ -1265,6 +1267,7 @@ impl ChatGptProvider {
         let ChatGptSseRequestAttempt {
             prompt_too_long_attempt,
             body: request_body,
+            submission_observer,
         } = attempt;
         let body_bytes = request_body.original_len;
         let body_wire_bytes = request_body.bytes.len();
@@ -1364,7 +1367,20 @@ impl ChatGptProvider {
         let request_builder = apply_runtime_request_config(request_builder, &self.runtime)?;
         let request_builder = request_builder.body(request_body.bytes);
         let result = match retry_budget {
-            Some(budget) => send_upstream_request_with_budget(request_builder, budget).await,
+            Some(budget) => {
+                send_upstream_request_with_budget(request_builder, budget, || {
+                    if let Some(observer) = submission_observer {
+                        notify_request_metadata_observer(
+                            Some(observer),
+                            ProviderRequestMetadata {
+                                submitted_attempt_body_bytes: Some(body_wire_bytes as u64),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                })
+                .await
+            }
             None => send_upstream_request_with_policy(request_builder, self.request_policy).await,
         };
 
@@ -1453,6 +1469,8 @@ impl ChatGptProvider {
                     ChatGptSseRequestAttempt {
                         prompt_too_long_attempt: 0,
                         body: request_body,
+                        // Native Responses supplies a header map even when the allowlist is empty.
+                        submission_observer: forwarded_headers.and(observer),
                     },
                     forwarded_headers,
                     Some(&mut *retry_budget),

@@ -10,8 +10,8 @@ use aisub2api_core::*;
 use aisub2api_providers::chatgpt::{CLAUDE_CODE_CONTEXT_1M_BETA, VIRTUAL_CONTEXT_1M_EXTRA_KEY};
 use aisub2api_providers::openai_request_log_info;
 use aisub2api_providers::provider::{
-    NativeResponsesRequest, NativeResponsesResponse, Provider, ProviderError, ProviderEvent,
-    ProviderRequestMetadata, ProviderRequestObserver, ProviderRequestObserverEvent,
+    NativeProviderEvent, NativeResponsesRequest, NativeResponsesResponse, Provider, ProviderError,
+    ProviderEvent, ProviderRequestMetadata, ProviderRequestObserver, ProviderRequestObserverEvent,
     ProviderRequestObserverEventKind, ProviderUsageMetadata, UpstreamErrorMetadata,
 };
 use axum::Json;
@@ -308,6 +308,7 @@ pub(crate) async fn execute_messages_request(
         Ok(stream) => {
             let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
             let observability = observability_enabled.then(|| ObservabilityContext {
+                native_chatgpt: false,
                 request_id: format!("{request_hash:016x}"),
                 provider_id: metrics_context.provider_id.clone(),
                 initiator: metrics_context.initiator,
@@ -365,6 +366,7 @@ pub(crate) async fn execute_messages_request(
         Err(e) => {
             let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
             let observability = observability_enabled.then(|| ObservabilityContext {
+                native_chatgpt: false,
                 request_id: format!("{request_hash:016x}"),
                 provider_id: metrics_context.provider_id.clone(),
                 initiator: metrics_context.initiator,
@@ -534,6 +536,7 @@ pub(crate) async fn execute_responses_request(
         }) => {
             let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
             let observability = observability_enabled.then(|| ObservabilityContext {
+                native_chatgpt: matches!(provider_type, ProviderType::ChatGPT),
                 request_id: request_id.to_string(),
                 provider_id: metrics_context.provider_id.clone(),
                 initiator: metrics_context.initiator,
@@ -571,6 +574,7 @@ pub(crate) async fn execute_responses_request(
         Err(error) => {
             let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
             let observability = observability_enabled.then(|| ObservabilityContext {
+                native_chatgpt: matches!(provider_type, ProviderType::ChatGPT),
                 request_id: request_id.to_string(),
                 provider_id: metrics_context.provider_id.clone(),
                 initiator: metrics_context.initiator,
@@ -1004,6 +1008,7 @@ struct RequestMetricsContext {
 
 #[derive(Clone)]
 struct ObservabilityContext {
+    native_chatgpt: bool,
     request_id: String,
     provider_id: String,
     initiator: &'static str,
@@ -1019,6 +1024,7 @@ struct ObservabilityContext {
 
 #[derive(Debug, Clone, Default)]
 struct RequestObserverState {
+    submitted_body_bytes: u64,
     prompt_too_long_retries: u64,
     prompt_too_long_original_body_bytes: u64,
     prompt_too_long_shrunk_body_bytes: u64,
@@ -1056,6 +1062,9 @@ impl RequestObserverState {
             }
             ProviderRequestObserverEventKind::RequestMetadata => {
                 if let Some(metadata) = event.request_metadata.as_ref() {
+                    self.submitted_body_bytes = self
+                        .submitted_body_bytes
+                        .saturating_add(metadata.submitted_attempt_body_bytes.unwrap_or(0));
                     merge_provider_request_metadata(metadata, &mut self.request_metadata);
                 }
             }
@@ -1141,11 +1150,36 @@ fn merge_provider_request_metadata(
 struct ObservabilityTiming {
     stream_duration_ms: u64,
     first_event_ms: Option<u64>,
+    first_content_ms: Option<u64>,
     last_event_gap_ms: u64,
     max_event_gap_ms: u64,
     idle_gap_count: u64,
     event_count: u64,
     last_event_at: Option<std::time::Instant>,
+}
+
+fn native_response_has_content(event: &ProviderEvent) -> bool {
+    let Some(NativeProviderEvent::OpenAiResponses(native)) = event.native_event() else {
+        return false;
+    };
+    let data = &native.data;
+    match data["type"].as_str().unwrap_or(&native.event) {
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => data["delta"]
+            .as_str()
+            .is_some_and(|delta| !delta.is_empty()),
+        "response.output_item.added" => {
+            matches!(
+                data["item"]["type"].as_str(),
+                Some("function_call" | "custom_tool_call")
+            ) && data["item"]["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        }
+        _ => false,
+    }
 }
 
 impl ObservabilityTiming {
@@ -1213,6 +1247,10 @@ fn build_observability_event(
         upstream_connect_ms: context.upstream_connect_ms,
         stream_duration_ms: timing.stream_duration_ms,
         first_event_ms: timing.first_event_ms,
+        first_content_ms: timing.first_content_ms,
+        upstream_submitted_body_bytes: context
+            .native_chatgpt
+            .then_some(observer_state.submitted_body_bytes),
         last_event_gap_ms: timing.last_event_gap_ms,
         max_event_gap_ms: timing.max_event_gap_ms,
         idle_gap_count: timing.idle_gap_count,
@@ -1986,6 +2024,10 @@ async fn stream_leader_response(
                             } else {
                                 Vec::new()
                             };
+                            let first_content = !frames.is_empty()
+                                && timing.first_content_ms.is_none()
+                                && observability.as_ref().is_some_and(|ctx| ctx.native_chatgpt)
+                                && native_response_has_content(&event);
                             let _ = broadcast_tx.send(InflightEvent::Event(event));
                             if leader_tx_open
                                 && let Err(send_error) = try_send_stream_frames(&sender, frames)
@@ -1996,6 +2038,8 @@ async fn stream_leader_response(
                                     StreamSendError::Full => "downstream_backpressure",
                                     StreamSendError::Closed => "client_disconnected",
                                 };
+                            } else if first_content {
+                                timing.first_content_ms = Some(start.elapsed().as_millis() as u64);
                             }
                             if !leader_tx_open && broadcast_tx.receiver_count() == 0 {
                                 break;
@@ -3610,6 +3654,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_first_content_requires_successful_downstream_enqueue() {
+        let created = json!({"type":"response.created"});
+        let reasoning = json!({"type":"response.reasoning_text.delta","delta":"thinking"});
+        let empty = json!({"type":"response.output_text.delta","delta":""});
+        let text = json!({"type":"response.output_text.delta","delta":"answer"});
+        let tool = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"list"}});
+        let completed = json!({"type":"response.completed","response":{"status":"completed"}});
+        let mut blocked = vec![created.clone(); 64];
+        blocked.push(text.clone());
+        for (events, native_chatgpt, expected_content) in [
+            (
+                vec![created.clone(), reasoning.clone(), empty, completed.clone()],
+                true,
+                false,
+            ),
+            (
+                vec![created, reasoning, text.clone(), completed.clone()],
+                true,
+                true,
+            ),
+            (vec![tool, completed.clone()], true, true),
+            (vec![text, completed], false, false),
+            (blocked, true, false),
+        ] {
+            let state = AppState::new(settings_with_provider(ProviderType::ChatGPT), None);
+            let start = std::time::Instant::now() - Duration::from_millis(100);
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = semaphore.clone().acquire_owned().await.unwrap();
+            let observer_state = Arc::new(StdMutex::new(RequestObserverState::default()));
+            let request = RequestMetricsContext {
+                provider_id: "test".into(),
+                model: "model".into(),
+                initiator: "user",
+            };
+            let stream = futures::stream::iter(events.into_iter().map(|data| {
+                Ok(ProviderEvent::openai_responses(
+                    SseEvent {
+                        event: data["type"].as_str().unwrap().into(),
+                        data,
+                    },
+                    vec![],
+                ))
+            }))
+            .boxed();
+            let response = stream_leader_response(
+                &state,
+                &request,
+                stream,
+                LeaderResponseContext {
+                    request_hash: 1,
+                    broadcast_tx: broadcast::channel(1).0,
+                    permits: StreamPermits {
+                        _request: permit,
+                        _provider: None,
+                    },
+                    start,
+                    observer_state: observer_state.clone(),
+                    observability: Some(ObservabilityContext {
+                        native_chatgpt,
+                        request_id: "test".into(),
+                        provider_id: "test".into(),
+                        initiator: "user",
+                        model: "model".into(),
+                        stream: true,
+                        start,
+                        provider_setup_ms: 0,
+                        upstream_connect_ms: 0,
+                        idle_gap_ms: 30_000,
+                        payload_stats: Default::default(),
+                        observer_state,
+                    }),
+                    stream_config: test_stream_config(),
+                    protocol: DownstreamProtocol::responses("model", Default::default()),
+                },
+            )
+            .await;
+            // Hold the body unread until forwarding finishes to exercise the full queue.
+            let _finished = semaphore.acquire().await.unwrap();
+            let snapshot = state.metrics.to_json().await;
+            let row = &snapshot["observability"]["recent"][0];
+            assert!(row["first_event_ms"].is_number());
+            if expected_content {
+                assert!(row["first_content_ms"].as_u64().unwrap() >= 100);
+            } else {
+                assert_eq!(row["first_content_ms"], Value::Null);
+            }
+            assert_eq!(
+                row["upstream_submitted_body_bytes"].as_u64(),
+                native_chatgpt.then_some(0)
+            );
+            drop(response);
+        }
+    }
+
+    #[tokio::test]
     async fn stream_latency_includes_time_before_upstream_stream_started() {
         let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
         let request = RequestMetricsContext {
@@ -3645,6 +3784,7 @@ mod tests {
                 start,
                 observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
                 observability: Some(ObservabilityContext {
+                    native_chatgpt: false,
                     request_id: "latency-fixture".to_string(),
                     provider_id: "test".to_string(),
                     initiator: "user",
@@ -5009,6 +5149,7 @@ mod tests {
         observer(ProviderRequestObserverEvent {
             event: ProviderRequestObserverEventKind::RequestMetadata,
             request_metadata: Some(ProviderRequestMetadata {
+                submitted_attempt_body_bytes: Some(120),
                 continuation_fallback_used: Some(true),
                 fallback_reason: Some("previous_response_not_found".to_string()),
                 context_upstream_overflow: Some(true),
@@ -5022,6 +5163,7 @@ mod tests {
                 transport: Some("sse".to_string()),
                 request_body_bytes: Some(1_000),
                 upstream_send_body_bytes: Some(800),
+                submitted_attempt_body_bytes: Some(300),
                 prompt_cache_key_present: Some(true),
                 prompt_cache_key_source: Some("client".to_string()),
                 stable_client_conversation_id_present: Some(true),
@@ -5040,6 +5182,7 @@ mod tests {
         });
 
         let state = state.lock().unwrap();
+        assert_eq!(state.submitted_body_bytes, 420);
         assert_eq!(state.request_metadata.transport.as_deref(), Some("sse"));
         assert_eq!(
             state.request_metadata.continuation_fallback_used,

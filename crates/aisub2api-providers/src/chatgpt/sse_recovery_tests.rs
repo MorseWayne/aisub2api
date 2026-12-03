@@ -271,8 +271,24 @@ fn compression_rejection() -> Reply {
 
 #[tokio::test]
 async fn compressed_native_request_retries_identical_json_without_encoding() {
-    let fixture = fixture(vec![compression_rejection(), success()]).await;
-    let provider = provider(&fixture, 2).await;
+    let transient = Reply {
+        status: 503,
+        body: String::new(),
+        headers: "",
+    };
+    let fixture = fixture(vec![transient, compression_rejection(), success()]).await;
+    let mut provider = provider(&fixture, 3).await;
+    provider.request_policy.retry_transient_statuses = true;
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&attempts);
+    let observer: crate::provider::ProviderRequestObserver = Arc::new(move |event| {
+        if let Some(bytes) = event
+            .request_metadata
+            .and_then(|m| m.submitted_attempt_body_bytes)
+        {
+            observed.lock().unwrap().push(bytes);
+        }
+    });
     let mut body = json!({
         "model":"gpt-6.1-sol", "stream":true, "store":false,
         "input":[{"role":"user","content":[{"type":"input_text","text":"Review a read."}]}],
@@ -292,18 +308,35 @@ async fn compressed_native_request_retries_identical_json_without_encoding() {
                     ResponsesLiteDecisionSource::ForcedOff,
                 ),
             },
-            None,
+            Some(&observer),
             Some(&headers),
             None,
         )
         .await
         .unwrap();
     assert!(response.status().is_success());
-    assert_eq!(*fixture.requests.lock().await, [body.clone(), body]);
+    assert_eq!(
+        *fixture.requests.lock().await,
+        [body.clone(), body.clone(), body]
+    );
     let headers = fixture.headers.lock().await;
-    assert_eq!(headers.len(), 2);
+    let submitted: Vec<u64> = headers
+        .iter()
+        .map(|headers| {
+            headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(*attempts.lock().unwrap(), submitted);
+    assert_eq!(headers.len(), 3);
     assert!(headers[0].contains("content-encoding: zstd"));
-    assert!(!headers[1].contains("content-encoding:"));
+    assert!(headers[1].contains("content-encoding: zstd"));
+    assert!(!headers[2].contains("content-encoding:"));
     for headers in headers.iter() {
         assert!(headers.contains("x-codex-turn-state: review-turn"));
         assert!(headers.contains("authorization: bearer fixture"));

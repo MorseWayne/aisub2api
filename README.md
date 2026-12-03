@@ -476,6 +476,7 @@ All admin endpoints require `Authorization: Bearer <admin_token>`. Falls back to
 ```
 
 - Top-level fields: current process session statistics
+- For native ChatGPT `POST /v1/responses`, `observability.recent` and `observability.stored.recent` include `first_content_ms` (route entry until the first text, refusal, or tool content is queued for the client) and `upstream_submitted_body_bytes` (encoded request body bytes submitted across all upstream attempts, including retries). No queued content yields `null`; a measured request with no submission yields zero bytes. Older rows and other routes have `null` for both fields.
 - `observability.recent` reports tool-result payload bytes, including the total, the bytes that precede the latest user input, and the largest single result. SQLite rows collected before these fields were added have no values for them.
 - `active_streams`: currently open streaming requests with request/provider/model/age/last event diagnostics only (no prompt content), useful for debugging long-session stalls
 - `stored` field: all-time cumulative data persisted in SQLite (survives restarts)

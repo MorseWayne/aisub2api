@@ -363,6 +363,9 @@ pub struct ProviderRequestMetadata {
     pub request_body_bytes: Option<u64>,
     #[serde(default)]
     pub upstream_send_body_bytes: Option<u64>,
+    /// Encoded application payload bytes submitted by this individual attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_attempt_body_bytes: Option<u64>,
     #[serde(default)]
     pub virtual_context_1m: Option<bool>,
     #[serde(default)]
