@@ -30,6 +30,9 @@ pub fn log_raw_api_payload(
     request_id: Option<&str>,
     payload: &Value,
 ) {
+    if !tracing::enabled!(target: "aisub2api::raw_payload", tracing::Level::INFO) {
+        return;
+    }
     let serialized = match serde_json::to_string(payload) {
         Ok(serialized) => serialized,
         Err(error) => {
@@ -76,6 +79,9 @@ pub fn log_raw_sse_event(
     request_id: Option<&str>,
     payload: &Value,
 ) {
+    if !tracing::enabled!(target: "aisub2api::raw_sse", tracing::Level::INFO) {
+        return;
+    }
     let event_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
     let serialized = match serde_json::to_string(payload) {
         Ok(serialized) => serialized,
@@ -112,6 +118,9 @@ pub fn log_raw_sse_named_event(
     event_type: &str,
     payload: &Value,
 ) {
+    if !tracing::enabled!(target: "aisub2api::raw_sse", tracing::Level::INFO) {
+        return;
+    }
     let serialized = match serde_json::to_string(payload) {
         Ok(serialized) => serialized,
         Err(error) => {
@@ -141,6 +150,9 @@ pub fn log_raw_sse_named_event(
 /// Log a raw upstream SSE text chunk (e.g. OpenAI Chat Completions `data:`
 /// frame) when `raw_sse_events` is enabled.
 pub fn log_raw_sse_frame(provider: &str, endpoint: &str, request_id: Option<&str>, frame: &str) {
+    if !tracing::enabled!(target: "aisub2api::raw_sse", tracing::Level::INFO) {
+        return;
+    }
     let single_line = frame.replace('\r', "\\r").replace('\n', "\\n");
     info!(
         target: "aisub2api::raw_sse",

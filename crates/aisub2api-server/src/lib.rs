@@ -2,6 +2,7 @@
 
 pub mod app;
 mod downstream;
+pub mod logging;
 pub mod middleware;
 mod non_stream;
 mod openai;
@@ -50,6 +51,13 @@ pub fn build_router(state: AppState, _settings: &Settings) -> Router {
 
 /// Run the server with the given settings.
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
+    run_with_log_filter(settings, None).await
+}
+
+pub async fn run_with_log_filter(
+    settings: Settings,
+    log_filter: Option<logging::LogFilter>,
+) -> anyhow::Result<()> {
     let host = settings.server.host.clone();
     let port = settings.server.port;
 
@@ -65,12 +73,14 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         }
     });
 
-    let state = AppState::new(settings.clone(), store);
+    let mut state = AppState::new(settings.clone(), store);
+    state.log_filter = log_filter;
     state.metrics.load_stored_totals().await;
     let router = build_router(state.clone(), &settings);
 
     // Spawn config file watcher
-    let _watcher = spawn_config_watcher(state.clone());
+    let _watcher =
+        Settings::config_file_path().and_then(|path| spawn_config_watcher(state.clone(), path));
 
     // Spawn SIGUSR1 handler for in-process config reload
     spawn_sigusr1_handler(state.clone());
@@ -140,85 +150,82 @@ fn spawn_model_warmup(state: AppState) {
     });
 }
 
-/// Spawn a background task that watches the config file for changes.
-/// Returns the watcher handle (dropped on shutdown).
-fn spawn_config_watcher(state: AppState) -> Option<RecommendedWatcher> {
-    let config_path = Settings::config_file_path()?;
-    if !config_path.exists() {
-        warn!(
-            "Config file not found at {}, skipping file watcher",
-            config_path.display()
-        );
-        return None;
-    }
-
-    let watch_path = config_path.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-
-    let mut watcher = match RecommendedWatcher::new(tx, notify::Config::default()) {
-        Ok(w) => w,
-        Err(e) => {
-            warn!("Failed to create config file watcher: {e}");
-            return None;
+/// Watch the containing directory so replacing the file does not detach the watch.
+fn watch_file(
+    path: &std::path::Path,
+    tx: tokio::sync::mpsc::Sender<()>,
+) -> Option<RecommendedWatcher> {
+    let directory = path.parent()?;
+    let watch_path = path.to_path_buf();
+    let handler = move |result: notify::Result<Event>| match result {
+        Ok(event)
+            if event.need_rescan()
+                || (matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                ) && event.paths.contains(&watch_path)) =>
+        {
+            // One pending wakeup is enough: the worker always reads the latest file.
+            let _ = tx.try_send(());
         }
+        Err(e) => warn!("Config watcher error: {e}"),
+        _ => {}
     };
 
-    if let Err(e) = watcher.watch(&watch_path, RecursiveMode::NonRecursive) {
-        warn!("Failed to watch config file {}: {e}", watch_path.display());
-        return None;
-    }
+    RecommendedWatcher::new(handler, notify::Config::default())
+        .and_then(|mut watcher| {
+            watcher.watch(directory, RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        })
+        .inspect_err(|e| {
+            warn!(
+                "Failed to watch config directory {}: {e}",
+                directory.display()
+            )
+        })
+        .ok()
+}
 
-    info!("Watching config file for changes: {}", watch_path.display());
-
-    // Spawn a task to handle file change events
-    tokio::spawn(async move {
-        let mut last_reload = std::time::Instant::now();
-        let debounce = std::time::Duration::from_secs(2);
-
+fn spawn_config_watcher(
+    state: AppState,
+    config_path: std::path::PathBuf,
+) -> Option<tokio::task::JoinSet<()>> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let watcher = watch_file(&config_path, tx.clone())?;
+    info!(
+        "Watching config file for changes: {}",
+        config_path.display()
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let _watcher = watcher;
+        let mut link_watch = None;
+        // Reconcile once after registering to cover changes since startup loaded settings.
         loop {
-            // Check for events (non-blocking poll with timeout)
-            match rx.try_recv() {
-                Ok(Ok(event)) => {
-                    // Only react to modify events
-                    if matches!(event.kind, EventKind::Modify(_)) {
-                        // Debounce: skip if reloaded recently
-                        if last_reload.elapsed() < debounce {
-                            continue;
-                        }
-                        last_reload = std::time::Instant::now();
-
-                        info!("Config file changed, reloading...");
-                        match Settings::load(&config_path) {
-                            Ok(new_settings) => {
-                                if let Err(e) = new_settings.validate() {
-                                    error!("Config validation failed after reload: {e}");
-                                    continue;
-                                }
-                                state.apply_settings(new_settings).await;
-                                info!("Config reloaded successfully");
-                            }
-                            Err(e) => {
-                                error!("Failed to reload config: {e}");
-                            }
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    warn!("Config watcher error: {e}");
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // No event, sleep briefly
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    info!("Config watcher channel disconnected");
-                    break;
-                }
+            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(())) => continue,
+                Ok(None) => break,
+                Err(_) => {}
+            }
+            // Writes through a symlink produce events in its target directory.
+            let target = std::fs::read_link(&config_path).ok().map(|target| {
+                let target = config_path.with_file_name(target);
+                target.canonicalize().unwrap_or(target)
+            });
+            if link_watch.as_ref().map(|(path, _)| path) != target.as_ref() {
+                link_watch = target
+                    .and_then(|path| watch_file(&path, tx.clone()).map(|watcher| (path, watcher)));
+            }
+            if let Err(e) = state.reload_from_disk(&config_path, false).await {
+                error!("Failed to reload config: {e}");
+            }
+            if rx.recv().await.is_none() {
+                break;
             }
         }
     });
 
-    Some(watcher)
+    Some(tasks)
 }
 
 /// Spawn a background task that listens for SIGUSR1 and reloads config.
@@ -231,20 +238,10 @@ fn spawn_sigusr1_handler(state: AppState) {
 
         while sigusr1.recv().await.is_some() {
             info!("Received SIGUSR1, reloading config...");
-            if let Some(path) = Settings::config_file_path() {
-                match Settings::load(&path) {
-                    Ok(new_settings) => {
-                        if let Err(e) = new_settings.validate() {
-                            error!("Config validation failed after SIGUSR1 reload: {e}");
-                            continue;
-                        }
-                        state.apply_settings(new_settings).await;
-                        info!("Config reloaded via SIGUSR1");
-                    }
-                    Err(e) => {
-                        error!("Failed to reload config via SIGUSR1: {e}");
-                    }
-                }
+            if let Some(path) = Settings::config_file_path()
+                && let Err(e) = state.reload_from_disk(&path, true).await
+            {
+                error!("Failed to reload config via SIGUSR1: {e}");
             }
         }
     });
@@ -292,5 +289,63 @@ async fn shutdown_signal() {
         let ctrl_c = tokio::signal::ctrl_c();
         let _ = ctrl_c.await;
         info!("Received SIGINT");
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn wait_for_limit(state: &AppState, expected: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.settings.read().await.limits.rate_limit != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watcher applied the latest file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watcher_follows_writes_through_a_config_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let target = real_dir.path().join("actual.toml");
+        let mut settings = Settings::default();
+        let state = AppState::new(settings.clone(), None);
+        settings.limits.rate_limit = 211;
+        std::fs::write(&target, settings.to_toml()).unwrap();
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let _watcher = spawn_config_watcher(state.clone(), path.clone()).unwrap();
+        wait_for_limit(&state, 211).await;
+        settings.limits.rate_limit = 212;
+        std::fs::write(&path, settings.to_toml()).unwrap();
+        wait_for_limit(&state, 212).await;
+    }
+
+    #[tokio::test]
+    async fn watcher_applies_first_save_rapid_saves_and_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::default();
+        let state = AppState::new(settings.clone(), None);
+        let _watcher = spawn_config_watcher(state.clone(), path.clone()).unwrap();
+
+        settings.limits.rate_limit = 201;
+        std::fs::write(&path, settings.to_toml()).unwrap();
+        wait_for_limit(&state, 201).await;
+        settings.limits.rate_limit = 202;
+        std::fs::write(&path, settings.to_toml()).unwrap();
+        settings.limits.rate_limit = 203;
+        let temp = dir.path().join("replacement");
+        std::fs::write(&temp, settings.to_toml()).unwrap();
+        std::fs::rename(temp, &path).unwrap();
+        wait_for_limit(&state, 203).await;
+        settings.limits.rate_limit = 204;
+        std::fs::write(&path, settings.to_toml()).unwrap();
+        wait_for_limit(&state, 204).await;
     }
 }

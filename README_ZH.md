@@ -187,6 +187,8 @@ aisub2api server restart             # 通过 SIGUSR1 重载配置（仅 Unix）
 aisub2api server status              # 查看守护进程运行状态
 ```
 
+TUI 保存后会向服务确认本次配置是否生效。日志级别和两个 raw 日志开关支持热更，关闭 raw 后，进行中的流也会停止输出后续原始事件。设置了 `RUST_LOG` 时，它仍优先于 `log.level`。修改 `server.host`、`server.port`、`log.file` 或 `log.with_stdout` 后，需要停止并重新启动服务进程。
+
 ### 本地维护
 
 ```bash

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use aisub2api_config::settings::LogConfig;
+use aisub2api_server::logging::LogFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_LOG_FILES: usize = 5;
@@ -106,7 +106,7 @@ fn rotated_path(path: &Path, index: usize) -> PathBuf {
 /// - Always writes to a log file (via non-blocking tracing_appender).
 /// - If `log_config.with_stdout` is true, also writes to stderr (for non-daemon server).
 /// - In TUI mode, call with `with_stdout = false` to avoid corrupting the terminal.
-pub fn init_logging(log_config: &LogConfig, tui_mode: bool) -> anyhow::Result<()> {
+pub fn init_logging(log_config: &LogConfig, tui_mode: bool) -> anyhow::Result<LogFilter> {
     let log_dir = log_dir();
     std::fs::create_dir_all(&log_dir)?;
 
@@ -120,34 +120,25 @@ pub fn init_logging(log_config: &LogConfig, tui_mode: bool) -> anyhow::Result<()
     let rotating_writer = RotatingLogWriter::new(log_file.clone(), MAX_LOG_BYTES, MAX_LOG_FILES)?;
     let (non_blocking, _guard) = tracing_appender::non_blocking(rotating_writer);
 
-    // Leak the guard so it lives for the process lifetime (it flushes on drop)
-    std::mem::forget(_guard);
-
+    let (filter, handle) = LogFilter::layer(log_config);
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_target(true)
-        .with_writer(non_blocking)
-        .with_filter(build_filter(log_config));
-
-    let level = log_config.level.clone();
-
-    if !tui_mode && log_config.with_stdout {
-        // Dual output: file + stderr
-        let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(non_blocking);
+    let stderr_layer = (!tui_mode && log_config.with_stdout).then(|| {
+        tracing_subscriber::fmt::layer()
             .with_ansi(std::io::stderr().is_terminal())
             .with_target(false)
             .with_writer(std::io::stderr)
-            .with_filter(build_filter(log_config));
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(file_layer)
+        .with(stderr_layer)
+        .init();
+    std::mem::forget(_guard);
 
-        tracing_subscriber::registry()
-            .with(file_layer)
-            .with(stderr_layer)
-            .init();
-    } else {
-        // File only (for TUI or daemon mode)
-        tracing_subscriber::registry().with(file_layer).init();
-    }
-
+    let level = &log_config.level;
     tracing::info!(
         "Logging initialized: level={level}, file={}, raw_api_payloads={}, raw_sse_events={}",
         log_file.display(),
@@ -158,29 +149,7 @@ pub fn init_logging(log_config: &LogConfig, tui_mode: bool) -> anyhow::Result<()
         tracing::info!("Dual output: file + stderr");
     }
 
-    Ok(())
-}
-
-fn build_filter(log_config: &LogConfig) -> EnvFilter {
-    let base = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        let level = &log_config.level;
-        EnvFilter::new(level)
-    });
-
-    let mut filter = base
-        .add_directive("hickory_proto=warn".parse().expect("valid filter"))
-        .add_directive("hickory_resolver=warn".parse().expect("valid filter"))
-        .add_directive("hyper=warn".parse().expect("valid filter"))
-        .add_directive("hyper_util=warn".parse().expect("valid filter"))
-        .add_directive("reqwest=warn".parse().expect("valid filter"))
-        .add_directive("tower_http=info".parse().expect("valid filter"));
-    if log_config.raw_api_payloads {
-        filter = filter.add_directive("aisub2api::raw_payload=info".parse().expect("valid filter"));
-    }
-    if log_config.raw_sse_events {
-        filter = filter.add_directive("aisub2api::raw_sse=info".parse().expect("valid filter"));
-    }
-    filter
+    Ok(handle)
 }
 
 pub fn default_log_file() -> PathBuf {

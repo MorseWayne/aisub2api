@@ -202,13 +202,19 @@ fn migrate_legacy_state_or_exit() {
 async fn async_main(cli: Cli) {
     // Initialize logging (early — before any work)
     let is_tui = matches!(&cli.command, Commands::Tui);
-    let settings = aisub2api_config::Settings::config_file_path()
-        .filter(|p| p.exists())
-        .and_then(|p| aisub2api_config::Settings::load(&p).ok());
-
-    let should_init_logging =
-        !matches!(&cli.command, Commands::Clean { .. } | Commands::Logs { .. });
+    let should_init_logging = !matches!(
+        &cli.command,
+        Commands::Clean { .. }
+            | Commands::Logs { .. }
+            | Commands::Server {
+                action: ServerAction::Start { .. }
+            }
+    );
     if should_init_logging {
+        let settings = aisub2api_config::Settings::config_file_path()
+            .filter(|p| p.exists())
+            .and_then(|p| aisub2api_config::Settings::load(&p).ok());
+
         let log_config = settings.as_ref().map(|s| &s.log);
         if let Err(e) = logging::init_logging(log_config.unwrap_or(&Default::default()), is_tui) {
             eprintln!("Warning: failed to initialize logging: {e}");
@@ -890,7 +896,10 @@ async fn handle_server(action: ServerAction) {
                 );
             }
 
-            if let Err(e) = aisub2api_server::run(settings).await {
+            let log_filter = logging::init_logging(&settings.log, false)
+                .inspect_err(|e| eprintln!("Warning: failed to initialize logging: {e}"))
+                .ok();
+            if let Err(e) = aisub2api_server::run_with_log_filter(settings, log_filter).await {
                 eprintln!("{} Server error: {e}", "Error:".red().bold());
                 cleanup_pid_file();
                 process::exit(1);

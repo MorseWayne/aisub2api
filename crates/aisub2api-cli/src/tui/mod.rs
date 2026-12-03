@@ -1,6 +1,7 @@
 pub mod app;
 pub mod pages;
 mod responses_lane;
+mod save_confirmation;
 pub mod theme;
 pub mod ui;
 pub mod widgets;
@@ -99,6 +100,7 @@ where
         poll_fetch(&mut app);
         // Poll background metrics results
         poll_metrics(&mut app);
+        save_confirmation::poll(&mut app);
 
         // Render
         terminal.draw(|f| ui::render(f, &app))?;
@@ -174,7 +176,7 @@ fn handle_key(app: &mut App, key: event::KeyEvent) {
     // Ctrl+S saves anywhere
     if is_ctrl_key(key, 's') {
         if apply_pending_input(app) {
-            save_settings_with_message(app, "Saved");
+            save_settings_with_feedback(app);
         }
         return;
     }
@@ -281,6 +283,14 @@ fn handle_paste(app: &mut App, text: &str) {
 }
 
 fn apply_pending_input(app: &mut App) -> bool {
+    if matches!(app.overlay.as_ref(), Some(Overlay::Picker(picker)) if matches!(picker.action, PickerAction::SetLogLevel))
+    {
+        handle_overlay_key(
+            app,
+            event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        return true;
+    }
     let Some(Overlay::Input(input)) = app.overlay.as_ref() else {
         return true;
     };
@@ -2311,14 +2321,11 @@ fn oauth_provider(app: &mut App) {
 }
 
 fn save_settings_with_feedback(app: &mut App) -> bool {
-    save_settings_with_message(app, "Configuration saved")
-}
-
-fn save_settings_with_message(app: &mut App, success_message: &str) -> bool {
+    app.save_confirmation = None;
     match save_settings(app) {
         Ok(SaveOutcome::Synced(_path)) => {
             app.dirty = false;
-            app.show_toast(Toast::success(success_message));
+            save_confirmation::start(app);
             true
         }
         Ok(SaveOutcome::ConfigSavedSyncFailed(err)) => {
@@ -2342,6 +2349,7 @@ enum SaveOutcome {
 
 fn save_settings(app: &App) -> Result<SaveOutcome, String> {
     let path = Settings::config_file_path().unwrap_or_else(|| PathBuf::from("config.toml"));
+    app.settings.validate().map_err(|e| e.to_string())?;
     let mark_onboarding_complete = should_mark_claude_onboarding_complete_on_save(app, &path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -4060,6 +4068,20 @@ mod tests {
             panic!("expected reasoning picker");
         };
         assert_eq!(picker.items, vec!["", "low", "medium"]);
+    }
+
+    #[test]
+    fn save_applies_highlighted_log_level() {
+        let mut app = App::new(Settings::default());
+        app.nav = NavItem::Log;
+        start_editing(&mut app);
+        handle_overlay_key(
+            &mut app,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        assert!(apply_pending_input(&mut app));
+        assert_eq!(app.settings.log.level, "warn");
+        assert!(app.overlay.is_none());
     }
 
     #[test]

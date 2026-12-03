@@ -890,6 +890,41 @@ fn resolved_model(
     }
 }
 
+/// Configuration consumed when opening the listener and log outputs.
+#[derive(Clone)]
+pub struct StartupSettings {
+    host: String,
+    port: u16,
+    log_file: Option<String>,
+    with_stdout: bool,
+}
+
+impl StartupSettings {
+    pub fn capture(settings: &Settings) -> Self {
+        Self {
+            host: settings.server.host.clone(),
+            port: settings.server.port,
+            log_file: settings.log.file.clone(),
+            with_stdout: settings.log.with_stdout,
+        }
+    }
+
+    pub fn restart_required(&self, settings: &Settings) -> Vec<&'static str> {
+        [
+            ("server.host", self.host != settings.server.host),
+            ("server.port", self.port != settings.server.port),
+            ("log.file", self.log_file != settings.log.file),
+            (
+                "log.with_stdout",
+                self.with_stdout != settings.log.with_stdout,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then_some(field))
+        .collect()
+    }
+}
+
 impl Settings {
     /// Load settings from a TOML file.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
@@ -922,6 +957,17 @@ impl Settings {
     /// Serialize settings to a TOML string.
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).expect("Settings serialization should not fail")
+    }
+
+    /// Stable identity for acknowledging a save, including masked credentials and
+    /// independent of provider map ordering or TOML formatting.
+    pub fn revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut normalized = self.clone();
+        normalized.infer_provider_types();
+        let mut value = serde_json::to_value(normalized).expect("settings are serializable");
+        value.sort_all_objects();
+        format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
     }
 
     /// Resolve a Claude model name to a `provider_id/upstream_model` string.
@@ -1148,6 +1194,21 @@ fn chatgpt_56_alias(provider_id: &str, model_id: &str) -> ModelAliasConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_tracks_credentials_and_survives_round_trip() {
+        let mut settings = Settings::from_toml(
+            "[providers.openai]\n[providers.anthropic]",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        settings.providers.get_mut("openai").unwrap().provider_type = None;
+        let revision = settings.revision();
+        let loaded = Settings::from_toml(&settings.to_toml(), Path::new("config.toml")).unwrap();
+        assert_eq!(loaded.revision(), revision);
+        settings.providers.get_mut("openai").unwrap().api_key = "rotated".into();
+        assert_ne!(settings.revision(), revision);
+    }
 
     #[test]
     fn test_parse_provider_id() {

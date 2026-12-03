@@ -530,6 +530,9 @@ pub enum ProviderFocus {
 
 pub struct App {
     pub settings: Settings,
+    pub initial_server_url: String,
+    pub initial_startup: aisub2api_config::settings::StartupSettings,
+    pub save_confirmation: Option<tokio::sync::oneshot::Receiver<Toast>>,
     pub nav: NavItem,
     pub focus: Focus,
     pub nav_idx: usize,
@@ -582,6 +585,9 @@ pub struct App {
 impl App {
     pub fn new(settings: Settings) -> Self {
         Self {
+            initial_server_url: super::server_client_base_url(&settings),
+            initial_startup: aisub2api_config::settings::StartupSettings::capture(&settings),
+            save_confirmation: None,
             settings,
             nav: NavItem::Dashboard,
             focus: Focus::Nav,
@@ -658,6 +664,7 @@ impl App {
     }
 
     pub fn mark_dirty(&mut self) {
+        self.save_confirmation = None;
         self.dirty = true;
     }
 

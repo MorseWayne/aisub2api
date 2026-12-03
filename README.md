@@ -103,6 +103,8 @@ aisub2api server restart             # Graceful config reload via SIGUSR1 (Unix 
 aisub2api server status              # Check if daemon is running
 ```
 
+After a TUI save, the server confirms which configuration it applied. The log level and raw logging switches update live. Disabling raw logging also suppresses subsequent events from active streams. An explicit `RUST_LOG` retains precedence over `log.level`. Changes to `server.host`, `server.port`, `log.file`, or `log.with_stdout` require stopping and starting the server process.
+
 ### Local Maintenance
 
 ```bash

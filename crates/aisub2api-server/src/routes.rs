@@ -2646,7 +2646,14 @@ pub async fn admin_get_config(State(state): State<AppState>, headers: HeaderMap)
     }
     let toml_str = settings.to_toml();
     let masked = mask_toml_keys(&toml_str);
-    Json(json!({"config": masked})).into_response()
+    Json(json!({
+        "config": masked,
+        "revision": settings.revision(),
+        "restart_required": state.startup.restart_required(&settings),
+        "log_filter_active": state.log_filter.is_some(),
+        "log_level_from_env": tracing_subscriber::EnvFilter::try_from_default_env().is_ok(),
+    }))
+    .into_response()
 }
 
 /// PUT /admin/config — update config
@@ -2655,6 +2662,7 @@ pub async fn admin_update_config(
     headers: HeaderMap,
     Json(update): Json<Value>,
 ) -> Response {
+    let _io = state.config_io.lock().await;
     let settings = state.settings.read().await;
     if !check_admin_auth(&headers, settings.admin_auth_token()) {
         return error_response(
@@ -2684,12 +2692,19 @@ pub async fn admin_update_config(
             }
 
             let config_toml = new_settings.to_toml();
-            state.apply_settings(new_settings).await;
-
             if let Some(path) = aisub2api_config::Settings::config_file_path()
                 && let Err(e) = std::fs::write(&path, config_toml)
             {
-                error!("Failed to write config to disk: {e}");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ErrorResponse::api_error(&format!("failed to save config: {e}")),
+                );
+            }
+            if let Err(e) = state.apply_settings(new_settings).await {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ErrorResponse::api_error(&format!("failed to apply config: {e}")),
+                );
             }
 
             info!("Config updated via admin API");
@@ -2714,17 +2729,18 @@ pub async fn admin_restart(State(state): State<AppState>, headers: HeaderMap) ->
     drop(settings);
 
     if let Some(path) = aisub2api_config::Settings::config_file_path() {
-        match aisub2api_config::Settings::load(&path) {
-            Ok(new_settings) => {
-                if let Err(e) = new_settings.validate() {
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        &ErrorResponse::invalid_request(&format!("validation failed: {e}")),
-                    );
-                }
-                state.apply_settings(new_settings).await;
-                info!("Config reloaded via admin restart");
-                Json(json!({"status": "reloaded"})).into_response()
+        match state.reload_from_disk(&path, true).await {
+            Ok(()) => Json(json!({"status": "reloaded"})).into_response(),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<aisub2api_config::ConfigError>(),
+                    Some(aisub2api_config::ConfigError::Validation(_))
+                ) =>
+            {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    &ErrorResponse::invalid_request(&e.to_string()),
+                )
             }
             Err(e) => {
                 error!("Config reload failed: {e}");

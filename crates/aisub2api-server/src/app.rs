@@ -1285,7 +1285,8 @@ mod tests {
 
         state
             .apply_settings(settings_with_limits(3, 2, 2, 60))
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             state.concurrency_limiter.read().await.available_permits(),
@@ -1376,6 +1377,9 @@ mod tests {
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
+    pub(crate) config_io: Arc<Mutex<()>>,
+    pub(crate) startup: aisub2api_config::settings::StartupSettings,
+    pub(crate) log_filter: Option<crate::logging::LogFilter>,
     pub provider_registry: Arc<RwLock<ProviderRegistry>>,
     provider_creation_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     model_refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -1754,6 +1758,9 @@ impl AppState {
     pub fn new(settings: Settings, store: Option<Arc<MetricsStore>>) -> Self {
         let limits = settings.limits.clone();
         Self {
+            startup: aisub2api_config::settings::StartupSettings::capture(&settings),
+            log_filter: None,
+            config_io: Arc::new(Mutex::new(())),
             settings: Arc::new(RwLock::new(settings)),
             provider_registry: Arc::new(RwLock::new(ProviderRegistry::with_model_cache_ttl(
                 model_cache_ttl_from_limits(&limits),
@@ -1775,14 +1782,34 @@ impl AppState {
         }
     }
 
-    pub async fn apply_settings(&self, settings: Settings) {
+    pub(crate) async fn reload_from_disk(
+        &self,
+        path: &std::path::Path,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        let _io = self.config_io.lock().await;
+        let settings = Settings::load(path)?;
+        settings.validate()?;
+        if force || settings.revision() != self.settings.read().await.revision() {
+            self.apply_settings(settings).await?;
+            tracing::info!("Config reloaded successfully");
+        }
+        Ok(())
+    }
+
+    pub async fn apply_settings(&self, settings: Settings) -> anyhow::Result<()> {
+        let mut current = self.settings.write().await;
+        if let Some(filter) = &self.log_filter {
+            filter.update(&settings.log)?;
+        }
         let limits = settings.limits.clone();
-        *self.settings.write().await = settings;
-        self.provider_registry.write().await.clear();
         self.provider_creation_locks.lock().await.clear();
+        self.provider_registry.write().await.clear();
         self.model_refresh_locks.lock().await.clear();
         self.provider_health.lock().await.clear();
         self.apply_limits(&limits).await;
+        *current = settings;
+        Ok(())
     }
 
     async fn apply_limits(&self, limits: &LimitsConfig) {
@@ -1825,6 +1852,15 @@ impl AppState {
             }
         };
 
+        // A reload can retire this creation while credentials are being fetched.
+        // Its original request may finish, but future requests need the new provider.
+        let locks = self.provider_creation_locks.lock().await;
+        if !locks
+            .get(provider_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &creation_lock))
+        {
+            return Ok(provider);
+        }
         Ok(self
             .provider_registry
             .write()
