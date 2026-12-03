@@ -1,5 +1,16 @@
 # Changelog
 
+## v6.0.14 - 2026-12-03
+
+### Added
+
+- `aisub2api update --check` checks the latest stable release without changing the installation. `aisub2api update` verifies the platform archive's SHA-256 before replacing the executable. A verified, running Linux `server start --daemon` instance is restarted and health-checked, with rollback attempted on failure. Other services are left for their operator to restart.
+- Native Responses logs now include the wait for first content and the time spent on upstream HTTP retries.
+
+### Changed
+
+- The TUI quota card shows the percentage **remaining** in the five-hour and weekly windows. An unavailable window shows a dash rather than zero.
+
 ## v6.0.13 - 2026-12-03
 
 ### Changed
