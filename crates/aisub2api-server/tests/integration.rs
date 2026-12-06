@@ -58,7 +58,7 @@ fn test_settings(upstream_url: &str, auth_token: &str) -> Settings {
             provider_max_concurrency: 10,
             provider_max_concurrency_queue: 16,
             model_cache_ttl_seconds: 3600,
-            max_non_stream_response_bytes: 32 * 1024 * 1024,
+            ..LimitsConfig::default()
         },
         http: HttpConfig::default(),
         log: LogConfig::default(),
@@ -1088,4 +1088,98 @@ async fn test_openai_endpoint_errors_use_openai_shape() {
     assert_eq!(stateful.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = stateful.json().await.unwrap();
     assert_eq!(body["error"]["param"], "previous_response_id");
+}
+
+#[tokio::test]
+async fn large_responses_history_reaches_upstream_intact() {
+    // One real history item, including JSON framing, exactly fills the default limit.
+    let limit = LimitsConfig::default().max_request_body_bytes;
+    let mut body = json!({"model":"gpt-4","stream":true,"input":[{"role":"user","content":""}]});
+    let content_bytes = limit - body.to_string().len();
+    body["input"][0]["content"] = json!("x".repeat(content_bytes));
+    let mock = Router::new().route("/responses", post(move |Json(request): Json<serde_json::Value>| async move {
+        assert_eq!(request["input"][0]["content"].as_str().unwrap().len(), content_bytes);
+        Response::builder().header("content-type","text/event-stream")
+            .body(Body::from("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_long\",\"status\":\"completed\",\"output\":[]}}\n\n")).unwrap()
+    })).layer(axum::extract::DefaultBodyLimit::max(limit + 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = test_settings(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "test-token",
+    );
+    let upstream = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let proxy = start_proxy(settings).await;
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/responses"))
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.text().await.unwrap().contains("resp_long"));
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn inference_body_limit_uses_actual_bytes_and_reloaded_settings() {
+    use axum::body::{Bytes, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let mut settings = test_settings("http://127.0.0.1:1", "test-token");
+    let state = AppState::new(settings.clone(), None);
+    let router = aisub2api_server::build_router(state.clone(), &settings);
+    settings.limits.max_request_body_bytes = 64;
+    state.apply_settings(settings).await.unwrap();
+
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+        let chunks = [Bytes::from(" ".repeat(64)), Bytes::from_static(b"{")];
+        let body = Body::from_stream(futures::stream::iter(chunks.map(Ok::<_, std::io::Error>)));
+        let request = Request::post(path)
+            .header("x-api-key", "test-token")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let field = if path == "/v1/messages" {
+            "type"
+        } else {
+            "code"
+        };
+        assert_eq!(json["error"][field], "request_too_large");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("64 bytes")
+        );
+
+        let unread = futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                panic!("unauthorized request body was polled")
+            },
+        );
+        let request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(unread))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let invalid = Request::post("/v1/responses")
+        .header("x-api-key", "test-token")
+        .header("content-type", "application/json")
+        .body(Body::from("{"))
+        .unwrap();
+    let response = router.oneshot(invalid).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(json["error"]["code"], "invalid_json");
 }

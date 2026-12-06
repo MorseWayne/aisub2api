@@ -16,7 +16,7 @@ use aisub2api_providers::provider::{
 };
 use axum::Json;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -33,7 +33,10 @@ use crate::app::{
     AppState, ConcurrencyAcquireError, ConcurrencyLimiter, InflightEvent, InflightFailure,
     RequestObservabilityEvent, RequestPayloadStats, TokenUsage,
 };
-use crate::downstream::{DownstreamProtocol, protocol_error_response, provider_error_response};
+use crate::downstream::{
+    DownstreamProtocol, InferenceApi, openai_error_response, protocol_error_response,
+    provider_error_response,
+};
 use crate::persistence::CompletedUsageRecord;
 
 const SSE_HEARTBEAT_FRAME: &[u8] = b": ping\n\n";
@@ -143,12 +146,77 @@ pub async fn health() -> &'static str {
     "ok"
 }
 
+/// Authenticate before buffering, and use one settings snapshot for this body.
+pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    mut request: Request,
+    api: InferenceApi,
+) -> Result<T, Response> {
+    let start = std::time::Instant::now();
+    let limit = {
+        let settings = state.settings.read().await;
+        if !check_auth(request.headers(), &settings.server.auth_token) {
+            state.metrics.record_request();
+            record_request_error(state, start);
+            return Err(api.error_response(
+                StatusCode::UNAUTHORIZED,
+                &ErrorResponse::authentication("invalid API key"),
+            ));
+        }
+        settings.limits.max_request_body_bytes
+    };
+    DefaultBodyLimit::max(limit).apply(&mut request);
+    let path = request.uri().path().to_owned();
+    let declared_bytes = request
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    match Json::<T>::from_request(request, state).await {
+        Ok(Json(value)) => Ok(value),
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            state.metrics.record_request();
+            record_request_error(state, start);
+            warn!(
+                path,
+                limit, declared_bytes, "Inference request body exceeded ingress limit"
+            );
+            let message = format!(
+                "Request body exceeds the aisub2api limit of {limit} bytes (limits.max_request_body_bytes)"
+            );
+            Err(api.error_response(error.status(), &ErrorResponse::request_too_large(&message)))
+        }
+        Err(error) => Err(match api {
+            InferenceApi::Anthropic => error.into_response(),
+            InferenceApi::OpenAi => {
+                let code = match error {
+                    JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_) => {
+                        Some("invalid_json")
+                    }
+                    JsonRejection::MissingJsonContentType(_) => Some("unsupported_media_type"),
+                    _ => None,
+                };
+                openai_error_response(
+                    error.status(),
+                    &error.body_text(),
+                    "invalid_request_error",
+                    code,
+                    None,
+                )
+            }
+        }),
+    }
+}
+
 /// POST /v1/messages — Anthropic Messages API proxy
 pub async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<MessagesRequest>,
+    request: Request,
 ) -> Response {
+    let request = match read_inference_json(&state, request, InferenceApi::Anthropic).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     execute_messages_request(state, headers, request, DownstreamProtocol::anthropic()).await
 }
 
@@ -169,19 +237,6 @@ pub(crate) async fn execute_messages_request(
         )
     };
     state.metrics.record_request();
-
-    // Auth check
-    {
-        let settings = state.settings.read().await;
-        if !check_auth(&headers, &settings.server.auth_token) {
-            record_request_error(&state, start);
-            return protocol_error_response(
-                &protocol,
-                StatusCode::UNAUTHORIZED,
-                &ErrorResponse::authentication("invalid API key"),
-            );
-        }
-    }
 
     let request = attach_virtual_context_metadata(
         attach_client_session_metadata(request, &headers),
@@ -416,18 +471,6 @@ pub(crate) async fn execute_responses_request(
         )
     };
     state.metrics.record_request();
-
-    {
-        let settings = state.settings.read().await;
-        if !check_auth(&headers, &settings.server.auth_token) {
-            record_request_error(&state, start);
-            return protocol_error_response(
-                &protocol,
-                StatusCode::UNAUTHORIZED,
-                &ErrorResponse::authentication("invalid API key"),
-            );
-        }
-    }
 
     let request_permit = match acquire_request_permit(&state, start, &protocol).await {
         Ok(permit) => permit,

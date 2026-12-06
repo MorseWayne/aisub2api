@@ -966,6 +966,16 @@ impl ErrorResponse {
         }
     }
 
+    pub fn request_too_large(message: &str) -> Self {
+        Self {
+            r#type: "error".to_string(),
+            error: AnthropicError {
+                error_type: "request_too_large".to_string(),
+                message: message.to_string(),
+            },
+        }
+    }
+
     pub fn invalid_request(message: &str) -> Self {
         Self {
             r#type: "error".to_string(),

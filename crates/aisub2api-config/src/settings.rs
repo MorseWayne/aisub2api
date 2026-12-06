@@ -662,6 +662,9 @@ pub struct LimitsConfig {
     pub provider_max_concurrency_queue: u32,
     #[serde(default = "default_model_cache_ttl_seconds")]
     pub model_cache_ttl_seconds: u64,
+    /// Maximum JSON body bytes accepted per inference request.
+    #[serde(default = "default_max_request_body_bytes")]
+    pub max_request_body_bytes: usize,
     /// Maximum logical payload bytes retained while assembling one non-stream response.
     #[serde(default = "default_max_non_stream_response_bytes")]
     pub max_non_stream_response_bytes: u64,
@@ -772,6 +775,9 @@ fn default_provider_max_concurrency_queue() -> u32 {
 fn default_model_cache_ttl_seconds() -> u64 {
     60 * 60
 }
+fn default_max_request_body_bytes() -> usize {
+    16 * 1024 * 1024
+}
 fn default_max_non_stream_response_bytes() -> u64 {
     32 * 1024 * 1024
 }
@@ -833,6 +839,7 @@ impl Default for LimitsConfig {
             provider_max_concurrency: default_provider_max_concurrency(),
             provider_max_concurrency_queue: default_provider_max_concurrency_queue(),
             model_cache_ttl_seconds: default_model_cache_ttl_seconds(),
+            max_request_body_bytes: default_max_request_body_bytes(),
             max_non_stream_response_bytes: default_max_non_stream_response_bytes(),
         }
     }
@@ -1134,6 +1141,11 @@ impl Settings {
         if self.limits.model_cache_ttl_seconds == 0 {
             return Err(ConfigError::Validation(
                 "limits.model_cache_ttl_seconds must be > 0".to_string(),
+            ));
+        }
+        if self.limits.max_request_body_bytes == 0 {
+            return Err(ConfigError::Validation(
+                "limits.max_request_body_bytes must be > 0".to_string(),
             ));
         }
         if self.limits.max_non_stream_response_bytes == 0 {
@@ -1508,14 +1520,16 @@ auth_token = "test-token"
             settings.limits.max_non_stream_response_bytes,
             32 * 1024 * 1024
         );
+        assert_eq!(settings.limits.max_request_body_bytes, 16 * 1024 * 1024);
         assert_eq!(settings.http.max_response_body_bytes, 16 * 1024 * 1024);
         assert_eq!(settings.http.max_sse_frame_bytes, 1024 * 1024);
     }
 
     #[test]
-    fn response_payload_limits_parse_overrides() {
+    fn payload_limits_parse_overrides() {
         let toml = r#"
 [limits]
+max_request_body_bytes = 8192
 max_non_stream_response_bytes = 4096
 
 [http]
@@ -1525,6 +1539,7 @@ max_sse_frame_bytes = 1024
 
         let settings = Settings::from_toml(toml, Path::new("test.toml")).unwrap();
 
+        assert_eq!(settings.limits.max_request_body_bytes, 8192);
         assert_eq!(settings.limits.max_non_stream_response_bytes, 4096);
         assert_eq!(settings.http.max_response_body_bytes, 2048);
         assert_eq!(settings.http.max_sse_frame_bytes, 1024);
@@ -1532,8 +1547,9 @@ max_sse_frame_bytes = 1024
     }
 
     #[test]
-    fn zero_response_payload_limits_are_rejected() {
+    fn zero_payload_limits_are_rejected() {
         for toml in [
+            "[limits]\nmax_request_body_bytes = 0\n",
             "[limits]\nmax_non_stream_response_bytes = 0\n",
             "[http]\nmax_response_body_bytes = 0\n",
             "[http]\nmax_sse_frame_bytes = 0\n",

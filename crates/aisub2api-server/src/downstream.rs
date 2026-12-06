@@ -6,7 +6,6 @@ use aisub2api_providers::provider::{
     NativeProviderEvent, ProviderError, ProviderEvent, UpstreamErrorMetadata,
 };
 use axum::Json;
-use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
@@ -210,18 +209,29 @@ pub(crate) fn protocol_error_response(
     status: StatusCode,
     error: &ErrorResponse,
 ) -> Response {
-    match protocol {
-        DownstreamProtocol::Anthropic => {
-            let body = serde_json::to_string(error).unwrap_or_default();
-            Response::builder()
-                .status(status)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap()
-        }
+    let api = match protocol {
+        DownstreamProtocol::Anthropic => InferenceApi::Anthropic,
         DownstreamProtocol::ChatCompletions(_) | DownstreamProtocol::Responses(_) => {
-            let (error_type, code) = openai_error_mapping(&error.error.error_type);
-            openai_error_response(status, &error.error.message, error_type, code, None)
+            InferenceApi::OpenAi
+        }
+    };
+    api.error_response(status, error)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InferenceApi {
+    Anthropic,
+    OpenAi,
+}
+
+impl InferenceApi {
+    pub(crate) fn error_response(self, status: StatusCode, error: &ErrorResponse) -> Response {
+        match self {
+            Self::Anthropic => (status, Json(error)).into_response(),
+            Self::OpenAi => {
+                let (error_type, code) = openai_error_mapping(&error.error.error_type);
+                openai_error_response(status, &error.error.message, error_type, code, None)
+            }
         }
     }
 }
@@ -448,6 +458,7 @@ impl JsonStatusResponse for Json<Value> {
 fn openai_error_mapping(error_type: &str) -> (&'static str, Option<&'static str>) {
     match error_type {
         "authentication_error" => ("invalid_request_error", Some("invalid_api_key")),
+        "request_too_large" => ("invalid_request_error", Some("request_too_large")),
         "permission_error" => ("permission_error", None),
         "rate_limit_error" => ("rate_limit_error", Some("rate_limit_exceeded")),
         "invalid_request_error" => ("invalid_request_error", None),

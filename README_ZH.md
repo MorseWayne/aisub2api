@@ -508,6 +508,7 @@ max_concurrency_queue = 32              # 全局并发等待队列长度
 provider_max_concurrency = 4            # 单个上游 provider 最大并发请求数
 provider_max_concurrency_queue = 16     # 单个 provider 并发等待队列长度
 model_cache_ttl_seconds = 3600          # 上游模型列表缓存时长（秒）
+max_request_body_bytes = 16777216       # 推理请求的 JSON 正文上限（16 MiB）
 max_non_stream_response_bytes = 33554432 # stream=false 保留的逻辑 ProviderEvent 上限（32 MiB）
 
 [http]

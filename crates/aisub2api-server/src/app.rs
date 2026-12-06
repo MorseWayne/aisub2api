@@ -750,7 +750,7 @@ mod tests {
                 provider_max_concurrency,
                 provider_max_concurrency_queue: 16,
                 model_cache_ttl_seconds: DEFAULT_MODEL_CACHE_TTL.as_secs(),
-                max_non_stream_response_bytes: 32 * 1024 * 1024,
+                ..LimitsConfig::default()
             },
             http: HttpConfig::default(),
             log: LogConfig::default(),

@@ -200,6 +200,7 @@ max_concurrency = 5                     # Max concurrent requests
 max_concurrency_queue = 32              # Requests allowed to wait for global concurrency
 provider_max_concurrency = 4            # Max concurrent upstream requests per provider
 provider_max_concurrency_queue = 16     # Requests allowed to wait per provider
+max_request_body_bytes = 16777216       # Maximum incoming JSON size for inference requests (16 MiB)
 max_non_stream_response_bytes = 33554432 # Logical ProviderEvent bytes retained for stream=false (32 MiB)
 
 [http]

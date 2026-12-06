@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
 use aisub2api_core::{Content, Message, MessageContent, MessagesRequest, Role, SystemPrompt, Tool};
-use axum::Json;
-use axum::extract::{State, rejection::JsonRejection};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::app::AppState;
-use crate::downstream::{DownstreamProtocol, openai_error_response};
+use crate::downstream::{DownstreamProtocol, InferenceApi, openai_error_response};
+use crate::routes::read_inference_json;
 
 const CHAT_FIELDS: &[&str] = &[
     "model",
@@ -83,11 +83,11 @@ impl RequestError {
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Result<Json<Value>, JsonRejection>,
+    request: Request,
 ) -> Response {
-    let value = match payload {
-        Ok(Json(value)) => value,
-        Err(error) => return json_rejection_response(error),
+    let value = match read_inference_json(&state, request, InferenceApi::OpenAi).await {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let (request, protocol) = match convert_chat_request(value) {
         Ok(converted) => converted,
@@ -100,11 +100,11 @@ pub async fn chat_completions(
 pub async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Result<Json<Value>, JsonRejection>,
+    request: Request,
 ) -> Response {
-    let value = match payload {
-        Ok(Json(value)) => value,
-        Err(error) => return json_rejection_response(error),
+    let value = match read_inference_json(&state, request, InferenceApi::OpenAi).await {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let (request, model) = match validate_native_responses_request(value) {
         Ok(converted) => converted,
@@ -121,17 +121,6 @@ pub async fn responses_websocket_upgrade_required() -> Response {
         "Responses WebSocket transport is not supported; retry with HTTPS streaming",
         "invalid_request_error",
         Some("responses_websocket_not_supported"),
-        None,
-    )
-}
-
-fn json_rejection_response(error: JsonRejection) -> Response {
-    let status = error.status();
-    openai_error_response(
-        status,
-        &error.body_text(),
-        "invalid_request_error",
-        Some("invalid_json"),
         None,
     )
 }
@@ -237,10 +226,13 @@ fn validate_native_responses_request(value: Value) -> Result<(Value, String), Re
 }
 
 fn request_object(value: Value) -> Result<Map<String, Value>, RequestError> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| RequestError::invalid("body", "request body must be a JSON object"))
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(RequestError::invalid(
+            "body",
+            "request body must be a JSON object",
+        )),
+    }
 }
 
 fn reject_unknown_fields(
