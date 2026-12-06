@@ -87,7 +87,7 @@ pub async fn chat_completions(
 ) -> Response {
     let value = match read_inference_json(&state, request, InferenceApi::OpenAi).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (request, protocol) = match convert_chat_request(value) {
         Ok(converted) => converted,
@@ -104,7 +104,7 @@ pub async fn responses(
 ) -> Response {
     let value = match read_inference_json(&state, request, InferenceApi::OpenAi).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (request, model) = match validate_native_responses_request(value) {
         Ok(converted) => converted,

@@ -151,17 +151,17 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
     state: &AppState,
     mut request: Request,
     api: InferenceApi,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     let start = std::time::Instant::now();
     let limit = {
         let settings = state.settings.read().await;
         if !check_auth(request.headers(), &settings.server.auth_token) {
             state.metrics.record_request();
             record_request_error(state, start);
-            return Err(api.error_response(
+            return Err(Box::new(api.error_response(
                 StatusCode::UNAUTHORIZED,
                 &ErrorResponse::authentication("invalid API key"),
-            ));
+            )));
         }
         settings.limits.max_request_body_bytes
     };
@@ -183,9 +183,12 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
             let message = format!(
                 "Request body exceeds the aisub2api limit of {limit} bytes (limits.max_request_body_bytes)"
             );
-            Err(api.error_response(error.status(), &ErrorResponse::request_too_large(&message)))
+            Err(Box::new(api.error_response(
+                error.status(),
+                &ErrorResponse::request_too_large(&message),
+            )))
         }
-        Err(error) => Err(match api {
+        Err(error) => Err(Box::new(match api {
             InferenceApi::Anthropic => error.into_response(),
             InferenceApi::OpenAi => {
                 let code = match error {
@@ -203,7 +206,7 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
                     None,
                 )
             }
-        }),
+        })),
     }
 }
 
@@ -215,7 +218,7 @@ pub async fn messages(
 ) -> Response {
     let request = match read_inference_json(&state, request, InferenceApi::Anthropic).await {
         Ok(request) => request,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     execute_messages_request(state, headers, request, DownstreamProtocol::anthropic()).await
 }
