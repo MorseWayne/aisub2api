@@ -1,5 +1,12 @@
 # Changelog
 
+## v6.0.16 - 2026-12-07
+
+### Fixed
+
+- Long conversations sent by clients such as dsh can now exceed the previous 2 MiB request limit. Messages, Chat Completions, and Responses accept up to 16 MiB by default. Set `limits.max_request_body_bytes` to adjust the limit.
+- Oversized inference requests return HTTP 413 with `request_too_large` and the configured byte limit. Authentication runs before the server buffers the request body.
+
 ## v6.0.15 - 2026-12-04
 
 ### Changed
