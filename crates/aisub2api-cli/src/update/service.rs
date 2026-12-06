@@ -133,8 +133,10 @@ impl Process {
             IpAddr::V6(ip) => (
                 "net/tcp6",
                 ip.octets()
-                    .chunks_exact(4)
-                    .map(|word| format!("{:08X}", u32::from_ne_bytes(word.try_into().unwrap())))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
                     .collect(),
                 "00000000000000000000000000000000",
             ),
