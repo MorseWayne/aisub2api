@@ -6,7 +6,7 @@ use aisub2api_providers::provider::{
     NativeProviderEvent, ProviderError, ProviderEvent, UpstreamErrorMetadata,
 };
 use axum::Json;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -265,8 +265,14 @@ pub(crate) fn provider_error_response(
     let metadata = error.upstream_metadata();
     let native_metadata = metadata.filter(|_| matches!(protocol, DownstreamProtocol::Responses(_)));
     let native_code = native_metadata.and_then(|metadata| metadata.code.as_deref());
-    let spend_limit = native_metadata.is_some_and(|metadata| metadata.status == 429)
-        && native_code.is_some_and(aisub2api_providers::http::is_spend_limit_code);
+    let gateway_limit = native_metadata.filter(|metadata| {
+        metadata.status == 429
+            && metadata.error_type.as_deref() == Some("usage_limit_reached")
+            && native_code == Some("spend_limit_reached")
+    });
+    let spend_limit = gateway_limit.is_some()
+        || (native_metadata.is_some_and(|metadata| metadata.status == 429)
+            && native_code.is_some_and(aisub2api_providers::http::is_spend_limit_code));
     let (status, response_error, retry_after, should_retry) =
         match error.without_upstream_metadata() {
             ProviderError::Authentication(message) => (
@@ -393,8 +399,14 @@ pub(crate) fn provider_error_response(
     let mut response = if spend_limit {
         openai_error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            &response_error.error.message,
-            "rate_limit_error",
+            gateway_limit
+                .and_then(|meta| meta.message.as_deref())
+                .unwrap_or(&response_error.error.message),
+            if gateway_limit.is_some() {
+                "usage_limit_reached"
+            } else {
+                "rate_limit_error"
+            },
             native_code,
             None,
         )
@@ -437,6 +449,16 @@ pub(crate) fn provider_error_response(
         response.headers_mut().insert("retry-after", value);
     }
     attach_upstream_error_headers(&mut response, metadata);
+    if let Some(metadata) = gateway_limit {
+        for header in &metadata.headers {
+            if header.name.starts_with("x-codex-")
+                && let Ok(name) = HeaderName::from_bytes(header.name.as_bytes())
+                && let Ok(value) = HeaderValue::from_str(&header.value)
+            {
+                response.headers_mut().insert(name, value);
+            }
+        }
+    }
     if let Some(request_id) = native_metadata.and_then(|metadata| metadata.request_id.as_deref())
         && let Ok(value) = HeaderValue::from_str(request_id)
     {

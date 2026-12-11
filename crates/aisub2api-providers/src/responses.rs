@@ -24,9 +24,9 @@ use crate::tool_choice::normalize_for_responses;
 
 mod correlation;
 mod errors;
-use errors::responses_error_event;
 pub(crate) use errors::{
-    responses_error_headers, responses_error_status, terminal_responses_error,
+    responses_error_event, responses_error_headers, responses_error_status,
+    terminal_responses_error,
 };
 mod signature;
 

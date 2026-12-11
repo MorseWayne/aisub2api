@@ -239,6 +239,7 @@ fn apply_codex_reasoning_defaults(
     if !reasoning.is_object() {
         *reasoning = json!({});
     }
+    super::normalize_persistent_effort(reasoning, &request.model);
     let Some(reasoning) = reasoning.as_object_mut() else {
         return;
     };

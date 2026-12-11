@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 const DEFAULT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -165,6 +165,13 @@ fn load_cache_from_path(path: &Path) -> Option<CapabilityCache> {
             entry.model_id.starts_with("gpt-5.6")
                 || super::builtin_chatgpt_model_spec(&entry.model_id).is_none()
         });
+        cache.version = 3;
+    }
+    if cache.version == 3 {
+        // GPT-6.3 Astra was previously cached with its active 272K window.
+        cache
+            .entries
+            .retain(|entry| entry.model_id != "gpt-6.3-astra");
         cache.version = CACHE_VERSION;
     }
     (cache.version == CACHE_VERSION).then_some(cache)
@@ -315,7 +322,7 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("raw-account"));
         let mut v2 = cache;
         v2.version = 2;
-        for model_id in ["gpt-6.2-astra", "gpt-6.1-terra", "custom"] {
+        for model_id in ["gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.3-astra", "custom"] {
             let mut entry = v2.entries[0].clone();
             entry.model_id = model_id.to_string();
             v2.entries.push(entry);
@@ -331,7 +338,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["gpt-5.6-luna", "custom"]
         );
-        let mut legacy = serde_json::to_value(&v2).unwrap();
+        let mut v3 = v2;
+        v3.version = 3;
+        write_cache_atomically(&path, &v3).unwrap();
+        let migrated = load_cache_from_path(&path).unwrap();
+        assert_eq!(migrated.version, CACHE_VERSION);
+        assert_eq!(
+            migrated
+                .entries
+                .iter()
+                .map(|entry| entry.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["gpt-5.6-luna", "gpt-6.2-astra", "gpt-6.1-terra", "custom"]
+        );
+        let mut legacy = serde_json::to_value(&v3).unwrap();
         legacy["version"] = serde_json::json!(1);
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(

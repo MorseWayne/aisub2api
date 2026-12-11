@@ -8,7 +8,7 @@ use crate::provider::ProviderError;
 use serde_json::Value;
 use std::time::Duration;
 
-pub(super) fn responses_error_event(value: &Value) -> Option<ProviderError> {
+pub(crate) fn responses_error_event(value: &Value) -> Option<ProviderError> {
     let kind = value.get("type")?.as_str()?;
     if kind == "response.incomplete" {
         let reason = value

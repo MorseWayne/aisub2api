@@ -19,7 +19,7 @@
 - **订阅直接转 API**：通过 OAuth 使用已有 ChatGPT/Codex 和 GitHub Copilot 订阅，无需为同一能力额外维护 API key。
 - **Agent 协议适配**：理解 Anthropic Messages、OpenAI Chat Completions/Responses、tool call、thinking、流式事件和 Codex 请求语义，不是简单 HTTP 转发。
 - **多 Provider 路由**：同一入口也可接入 OpenAI、Anthropic、OpenRouter、Google 和私有兼容服务。
-- **Claude Code 上下文增强**：为符合条件的 ChatGPT 模型提供虚拟 1M 投影、十款内置模型的 872K 回退窗口、本地上下文预检和自动压缩信号。
+- **Claude Code 上下文增强**：为符合条件的 ChatGPT 模型提供虚拟 1M 投影、分模型回退窗口、本地上下文预检和自动压缩信号。
 - **按模型能力配置推理**：模型别名、推理强度和能力约束由真实模型元数据驱动，避免发送不支持的参数。
 - **可观察、可运营**：内置 TUI Dashboard、SQLite 历史指标、限流、并发控制、热重载、守护进程和请求去重。
 - **单文件部署**：原生 Rust 二进制，零运行时依赖，适合个人工作站和团队网关。
@@ -281,9 +281,9 @@ reasoning_effort_levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
 # responses_lite = true # 按需显式选择 Lite；省略则采用默认策略
 ```
 
-ChatGPT provider 会优先通过 OAuth 从 Codex `/models` 获取在线模型目录，并把最近一次成功获取的上下文能力写入 XDG cache 下的 `aisub2api/chatgpt/model-capabilities.json`。上下文、图片和推理能力的来源优先级为：显式 `model_capabilities` 覆盖 > 同 provider / Base URL / 身份摘要 / 模型的远端缓存 > 内置能力表；Lite/Full 的默认策略见下文。身份摘要包含可用的账号、用户、邮箱、套餐及额外路由头信息；已知身份的普通 token 轮换可以继续复用，身份改变或 provider 被替换后，旧刷新结果会被拒绝。从 v2 缓存升级时，代理会重新获取原先优先采用活跃窗口的七款内置 GPT-6 系列模型的条目，其他 v2 条目继续可用。缓存不保存原始账号或 token，并采用临时文件加原子重命名写入。
+ChatGPT provider 会优先通过 OAuth 从 Codex `/models` 获取在线模型目录，并把最近一次成功获取的上下文能力写入 XDG cache 下的 `aisub2api/chatgpt/model-capabilities.json`。上下文、图片和推理能力的来源优先级为：显式 `model_capabilities` 覆盖 > 同 provider / Base URL / 身份摘要 / 模型的远端缓存 > 内置能力表；Lite/Full 的默认策略见下文。身份摘要包含可用的账号、用户、邮箱、套餐及额外路由头信息；已知身份的普通 token 轮换可以继续复用，身份改变或 provider 被替换后，旧刷新结果会被拒绝。从 v2 缓存升级时，代理会刷新内置 GPT-6 系列的窗口记录。从 v3 升级时，仅刷新 GPT-6.3 Astra 的窗口记录。缓存不保存原始账号或 token，并采用临时文件加原子重命名写入。
 
-对下表十款模型和其他 GPT-5.6 变体，代理优先采用账号目录中的 `max_context_window`，缺少有效最大值时采用 `context_window`。在线目录不可用时，下表十款模型的内置回退窗口均为 **872,000 tokens**。
+对下表十一款内置模型和其他 GPT-5.6 变体，代理优先采用账号目录中的 `max_context_window`，缺少有效最大值时采用 `context_window`。表中列出在线目录不可用时的回退值。
 
 | 模型 | 用途 | Context | 推理强度 | Auto 默认路径 |
 |------|------|---------|----------|----------------|
@@ -297,16 +297,21 @@ ChatGPT provider 会优先通过 OAuth 从 Codex `/models` 获取在线模型目
 | `gpt-6.1-terra` | 可选通用模型 | 872k | `low`…`ultra` | Lite（跟随目录） |
 | `gpt-6.2-sol` | 可选通用模型 | 872k | `low`…`ultra` | Full |
 | `gpt-6.2-astra` | 可选高级模型 | 872k | `low`…`ultra` | Full |
+| `gpt-6.3-astra` | 可选高级模型 | 872k | `low`…`ultra`、`persistent` | Full |
 
-2026 年 12 月 3 日，以上十款模型在同一 ChatGPT 订阅账号上通过原生 Responses 请求各处理了至少 872,059 个输入 tokens，并正确读回开头、中间和结尾的随机标记。该数值是已验证的输入下限。
+2026 年 12 月 3 日，表中前十款模型在同一 ChatGPT 订阅账号上通过原生 Responses 请求各处理了至少 872,059 个输入 tokens，并正确读回开头、中间和结尾的随机标记。该数值是已验证的输入下限。
 
-两款 GPT-6.2 的 Ultra 在上游请求中使用 `xhigh`。`openai/gpt-6-astra` 声明公开 API 的 1,050,000 context、128,000 output 和 `low` 到 `max` 推理能力，Messages 请求也使用 Responses。
+2026 年 12 月 12 日，GPT-6.3 Astra 在 Full 通道处理了 872,127 个输入 tokens，按顺序读回了三个随机标记。另一条请求在同一轮返回了两个独立的函数调用。[实测记录](docs/reviews/2026-12-12-codex-upstream-alignment.md)
 
-原生 Responses 保留失败事件的结构、机器码和退避信息。API key、项目和组织支出上限保留 HTTP 429，并跳过上游重试。ChatGPT 上游 WebSocket 单帧最大 1 MiB。Auto 模式下，超过握手声明的消息上限或在首条服务端文本前收到 1009 时，仅当前请求改用 SSE。
+两款 GPT-6.2 和 GPT-6.3 Astra 的 Ultra 在上游请求中使用 `xhigh`。GPT-6.3 Astra 的 Persistent 是 Codex 长任务模式。客户端管理执行指令、时间预算和多轮工具调用，ChatGPT 适配器负责把该预设映射为上游的 `disabled`。`openai/gpt-6-astra` 声明公开 API 的 1,050,000 context、128,000 output 和 `low` 到 `max` 推理能力，Messages 请求也使用 Responses。
+
+原生 Responses 透传 `x-codex-exclude` 和 `x-codex-exclude-stream-fields`，保留失败事件的结构、机器码和退避信息。API key、项目、组织和网关支出上限保留 HTTP 429，并跳过上游重试。网关返回的 `usage_limit_reached` 类型、`spend_limit_reached` 代码和管理员指引会交给客户端。
+
+ChatGPT 转换请求在 SSE 与 WebSocket 上采用 Codex 的默认流字段排除规则。上游 WebSocket 单帧最大 1 MiB。Auto 模式下，超过握手声明的消息上限或在首条服务端文本前收到 1009 时，仅当前请求改用 SSE。
 
 升级后，ChatGPT Messages SSE 的输出前 overload 恢复、Anthropic 错误类型和 request ID 保留自动生效，无需迁移 token 或手工添加 Claude Code 环境变量。恢复窗口最多 5 秒，累计达到 64 个事件或 256 KiB 时交付；HTTP 和 SSE 共用重试次数，文本、thinking、工具调用或未知事件交付后不再透明重放。原生 Responses 和 WebSocket 保留现有恢复行为。
 
-默认 `responses_lite = "auto"` 时，`gpt-5.6-sol`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6.2-sol`、`gpt-6.2-astra` 自动选择 Full，`gpt-6-luna` 选择 Lite，无需手写逐模型配置；其他模型继续按在线目录或内置回退判断。Full 允许并行，仍尊重上游的并行能力和客户端显式限制，不强制模型每轮合并调用。
+默认 `responses_lite = "auto"` 时，`gpt-5.6-sol`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 自动选择 Full，`gpt-6-luna` 选择 Lite，无需手写逐模型配置；其他模型继续按在线目录或内置回退判断。Full 允许并行，仍尊重上游的并行能力和客户端显式限制，不强制模型每轮合并调用。
 
 用户显式配置仍然优先。例如，要把 Astra 改回 Lite：
 
@@ -331,7 +336,7 @@ responses_lite = true
 
 #### Claude Code 虚拟 1M 与真实上游窗口
 
-Claude Code 2.1.206+ 支持通过模型名 `[1m]` 后缀启用 1M 上下文协议。`claude_code_context = "auto"` 是默认值：对真实上下文大于 200k 的 ChatGPT 模型，TUI 保存时只在同步到 Claude Code 的五个模型环境变量上追加 `[1m]`；代理内部的 `ModelInfo.context_window` 仍保持上游真实值，十款内置模型的回退值均为 872k。设置为 `standard` 或在 Providers 页把 **Claude Context** 切到 `OFF` 可关闭投影。
+Claude Code 2.1.206+ 支持通过模型名 `[1m]` 后缀启用 1M 上下文协议。`claude_code_context = "auto"` 是默认值：对真实上下文大于 200k 的 ChatGPT 模型，TUI 保存时只在同步到 Claude Code 的五个模型环境变量上追加 `[1m]`；代理内部的 `ModelInfo.context_window` 仍保持上游真实值，十一款内置模型的回退值均为 872k。设置为 `standard` 或在 Providers 页把 **Claude Context** 切到 `OFF` 可关闭投影。
 
 代理不删除历史消息，也不向上游额外发起压缩请求。虚拟 1M 请求会在本地按内容估算 token；同一账号、模型和稳定 session 的连续请求优先采用“最近一次上游 usage + 新增 delta”，否则使用完整粗估，图片和文档按固定 2000 token 计入而不是按 base64 长度。接近真实窗口时，代理在上游请求前返回 Claude Code 可识别的 HTTP 400 `invalid_request_error`：
 
@@ -577,7 +582,7 @@ Responses 错误会保留服务端重试建议和请求 ID。HTTP 等待建议�
 
 最后一个流式消费者断开后，Proxy 会立即停止上游读取；仍有其他共享消费者时继续传输。ChatGPT 客户端仅在已知 HTTPS/WSS ChatGPT 域名存储上游 `__oailb` 路由 Cookie，并在同一 provider 的 HTTP 与 WebSocket 之间共享，遵守域名、路径、安全传输和过期规则。WebSocket 连接及续接状态按凭证所有者和路由配置隔离。
 
-使用 `transport = "auto"` 时，一次允许 fallback 的 WebSocket 失败会让该 provider 实例持续使用 HTTP/SSE，直到 provider 重载；不再维护定时恢复状态，也不再发送旧的 `generate=false` prewarm 请求。
+使用 `transport = "auto"` 时，触发回退的临时 WebSocket 故障会让该 provider 实例使用 HTTP/SSE 五分钟。上游 `Retry-After` 指定更长时间时，代理按上游要求等待。冷却结束后的下一个请求使用完整输入建立新连接。握手收到 HTTP 426 时，代理持续使用 HTTP/SSE，直到 provider 重载。
 
 ### OpenAI 客户端接入
 

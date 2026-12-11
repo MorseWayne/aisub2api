@@ -695,6 +695,8 @@ fn native_responses_request_headers(headers: &HeaderMap) -> HeaderMap {
     const FORWARDED: &[&str] = &[
         "openai-beta",
         "x-codex-beta-features",
+        "x-codex-exclude",
+        "x-codex-exclude-stream-fields",
         "x-openai-internal-codex-responses-lite",
         "x-codex-turn-state",
         "x-codex-turn-metadata",
@@ -743,11 +745,17 @@ fn attach_native_responses_headers(response: &mut Response, upstream: &HeaderMap
         let allowed = matches!(
             name_text,
             "x-request-id"
+                | "x-oai-request-id"
+                | "x-openai-request-id"
+                | "x-ms-request-id"
+                | "cf-ray"
                 | "openai-model"
                 | "x-openai-model"
                 | "x-codex-turn-state"
                 | "x-models-etag"
                 | "x-reasoning-included"
+                | "x-codex-active-limit"
+                | "x-codex-rate-limit-reached-type"
                 | "x-codex-safety-buffering-enabled"
                 | "x-codex-safety-buffering-faster-model"
                 | "retry-after"
@@ -5223,6 +5231,7 @@ mod tests {
             .with_upstream_metadata(UpstreamErrorMetadata {
                 status: 429,
                 code: None,
+                error_type: None,
                 retry_after: Some(5),
                 request_id: Some("req_abc".to_string()),
                 message: Some("slow down".to_string()),

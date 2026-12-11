@@ -1,33 +1,38 @@
 # Reviewed Upstream Baseline
 
 - Codex repository: `https://github.com/openai/codex.git`
-- Reviewed commit: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008` (`Update the openai-docs skill for GPT-6.2 (#62447)`)
-- Reviewed at: `2026-11-19` (`Asia/Shanghai`)
-- Previous reviewed commit: `ee344ca9458351a6ea102795fa73110ad3ede5dc`
-- Analyzed range: `ee344ca9458351a6ea102795fa73110ad3ede5dc..b9559ff737000a4fcf7a0e12c3353cca1ea4d008` (269 commits, 1,692 changed files screened by contract relevance)
-- Reviewed for aisub2api: `v6.0.9`, commit `bd718581194039c75a03891e66fa64529d4446d7`.
-- Review scope: GPT-6.2 catalogs and reasoning effort, scoped spend-limit errors, terminal SSE delivery, Apps tool result pass-through and authorization, WebSocket and compaction lifecycle, and endpoints outside the proxy contract.
-- Review report: [2026-11-19 Codex upstream alignment](../../../../docs/reviews/2026-11-19-codex-upstream-alignment.md). Previous review: [2026-11-15](../../../../docs/reviews/2026-11-15-codex-upstream-alignment.md).
-- P1 and P2 were implemented against this baseline in the working tree. See the implementation results and remaining verification boundaries below.
+- Reviewed commit: `af624ee136ac4320981eed98df146bd1242ed202` (`Extract plugin materialization into a dedicated crate (#67286)`)
+- Reviewed at: `2026-12-12` (`Asia/Shanghai`)
+- Previous reviewed commit: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008`
+- Analyzed range: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008..af624ee136ac4320981eed98df146bd1242ed202` (1,212 commits, 4,517 changed files screened by contract relevance)
+- Reviewed for aisub2api: `v6.0.16`, commit `4d35a5c101544195cdd50809bb6f30a7972978e2` plus the working tree alignment.
+- Compared `rust-v0.177.1` (`68bee04c62`), `rust-v0.177.2` (`50f488a05b`) and main for model discovery, reasoning, Responses headers, installation identity, streaming, HTTP errors and WebSocket recovery.
+- Review report: [2026-12-12 Codex upstream alignment](../../../../docs/reviews/2026-12-12-codex-upstream-alignment.md). Previous review: [2026-11-19](../../../../docs/reviews/2026-11-19-codex-upstream-alignment.md).
 
 ## Checkout Synchronization
 
-- Fetched target: `origin/main`, resolved to `b9559ff737000a4fcf7a0e12c3353cca1ea4d008` before resetting.
-- Local checkout `before_sha`: `ee344ca9458351a6ea102795fa73110ad3ede5dc`.
-- Local checkout `after_sha`: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008`.
-- Last completed synchronization: `2026-11-19` (`Asia/Shanghai`).
-- Ran `git reset --hard <fetched_sha>` and `git clean -fd` in the identified Codex reference checkout. The checkout was clean before synchronization; no local tracked edits or untracked files were replaced. HEAD matches the fetched target and status is clean.
-- No upstream source edits, commits, pushes, binary installs, or service restarts were performed.
+- Fetched target: `origin/main`, resolved to `af624ee136ac4320981eed98df146bd1242ed202`.
+- Local checkout `before_sha`: `91424c4884a2e1ce5772602d39444d7501ab3c74`.
+- Local checkout `after_sha`: `af624ee136ac4320981eed98df146bd1242ed202`.
+- Last completed synchronization: `2026-12-12` (`Asia/Shanghai`).
+- Ran `git reset --hard <fetched_sha>` and `git clean -fd` on the clean Codex reference checkout. HEAD matches the fetched target. Local edits and untracked files replaced: zero.
 
 ## Known Contract
 
-- Native `/v1/responses` remains streaming-only and stateless for OpenAI and ChatGPT provider types. Downstream WebSocket probes return 426.
-- OpenAI native requests preserve standard and unknown fields. ChatGPT applies provider-specific input, output-token, reasoning, and Responses Lite normalization; `bd71858` also removes unsupported `temperature` and `top_p` and advertises those limitations.
-- Native items preserve incremental tools, configuration updates, numeric reasoning, item IDs, image references, encrypted output, annotations, logprobs, client metadata, and unknown future fields.
-- `/v1/models` exposes aisub2api capability metadata rather than Codex's complete private model catalog schema.
-- ChatGPT fallback models include GPT-6.2 Sol and GPT-6.1 Sol/Terra at 500,000 tokens and GPT-6.2 Astra at 272,000. Online catalogs and explicit overrides take precedence.
-- Native Responses preserves upstream HTTP error codes and request IDs and forwards terminal SSE `error` and `response.failed` events. Scoped spend limits are terminal HTTP 429 errors.
-- Automatic WebSocket fallback after connection or protocol startup errors is one-way for the provider instance. An advertised size limit or an early 1009 falls back for the individual request.
+- Native `/v1/responses` is streaming-only and stateless for OpenAI and ChatGPT providers. Downstream WebSocket probes return 426.
+- OpenAI preserves native request fields. ChatGPT normalizes input, reasoning and Responses Lite and removes unsupported `temperature`, `top_p` and `max_output_tokens`.
+- Native items preserve incremental tools, configuration updates, numeric reasoning, item IDs, image references, encrypted output, annotations, logprobs, client metadata and unknown fields.
+- `/v1/models` exposes aisub2api capabilities. All eleven built-in ChatGPT models prefer the catalog maximum and default to 872K offline. GPT-6.3 Astra uses Full in Auto. The v4 cache migration drops its old v3 window entry. Explicit settings take precedence.
+- Native Responses retains upstream HTTP error codes and request IDs and forwards terminal SSE `error` and `response.failed` events. Scoped and gateway spend limits are terminal HTTP 429 errors.
+- Auto WebSocket fallback cools down for five minutes or longer server retry advice. Upgrade rejection with HTTP 426 lasts until provider reload.
+
+## Implemented Alignment (2026-12-12)
+
+- Added GPT-6.3 Astra, mapping Ultra to `xhigh` and Persistent to `disabled`. The offline recommendation remains GPT-5.6 Sol.
+- Forwarded native field exclusions and request IDs. Translated ChatGPT requests negotiate stream exclusions and send the installation ID header on trusted ChatGPT destinations.
+- Protected gateway spend-limit messages and rate-limit headers. Processed peer rejections during blocked uploads and isolated old connection pools during fallback.
+- Verified GPT-6.3 Astra Full on one authorized subscription over native HTTP/SSE. One response returned two distinct tool calls. A high-repetition input received HTTP 400 with no code. A second, segmented input completed with 872,127 input tokens and three correct markers. The updated proxy reported 872K against the account catalog.
+- Verified ten loopback probes with synthetic credentials using the 0.177.2 catalog and a simulated unavailable catalog. Cargo reported 747 passed and one ignored daemon update test. Formatting, strict Clippy and whitespace checks passed.
 
 ## Implemented Alignment (2026-11-19)
 
@@ -74,7 +79,8 @@
 
 - P3 is optional: count reasoning removals from `input_transformations` without storing encrypted contents or making diagnostic parsing fatal. Actual private-backend availability remains unverified.
 - Real-provider entitlement, model lane and service-tier behavior, policy capacity failures, model-not-found variants, audio validation errors, and private Apps result acceptance remain unverified.
-- Codex's permanent HTTP fallback is session scoped while aisub2api applies it to the shared provider instance. This intentionally favors a single simple transport state; a failing client can move unrelated clients on the same provider to SSE until reload.
+- Codex scopes transport cooldown to a session. The proxy shares it per provider and keeps message-size fallback request-local. The idle pool uses on-demand reads. WebSocket handshake ETags do not trigger background catalog refresh.
+- The first high-repetition rejection remains unexplained. GPT-6.3 Astra WebSocket and Persistent task execution were not tested live. Persistent turn deadlines and prompts belong to the client.
 - Active upstream interruption on Lite cancellation is a disabled Codex runtime feature and is not exposed by aisub2api.
 - Guardian, gateway/workspace orchestration, model-owned prompt/tool templates, voice/WebRTC, image generation/file upload endpoints, remote exec-server, and app-server APIs remain outside the public proxy scope.
 

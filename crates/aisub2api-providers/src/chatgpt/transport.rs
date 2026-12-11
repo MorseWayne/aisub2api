@@ -11,7 +11,7 @@ use crate::provider::ProviderEvent;
 use crate::responses::{responses_error_headers, responses_error_status, terminal_responses_error};
 use aisub2api_config::settings::ReasoningMarkerMode;
 use base64::Engine;
-use futures::{SinkExt, Stream, StreamExt, stream::BoxStream};
+use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, stream::BoxStream};
 use reqwest::{
     StatusCode, Url,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
@@ -244,13 +244,6 @@ impl ChatGptWebSocketSession {
         let connection_id = self.next_connection_id;
         self.next_connection_id = self.next_connection_id.saturating_add(1).max(1);
         connection_id
-    }
-
-    fn clear_volatile_state(&mut self) {
-        self.cached.clear();
-        self.continuations.clear();
-        self.busy.clear();
-        self.generations.clear();
     }
 
     fn preferred_connection_id(
@@ -1040,6 +1033,7 @@ pub(super) struct ChatGptWebSocketStreamStart {
 }
 
 pub(super) struct ChatGptWebSocketRequestContext<'a> {
+    pub(super) session: super::WebSocketSession,
     pub(super) marker_mode: ReasoningMarkerMode,
     pub(super) stable_client_conversation_id: Option<&'a str>,
     pub(super) request_id: u64,
@@ -1058,6 +1052,7 @@ where
     F: Fn(&Value) + Send + Sync + 'static,
 {
     let ChatGptWebSocketRequestContext {
+        session: websocket_session,
         marker_mode,
         stable_client_conversation_id,
         request_id,
@@ -1068,6 +1063,7 @@ where
     let connection_key = websocket_connection_key(provider, token, &body);
     let (mut connection, reused, checked_out_connection_id) = match checkout_connection(
         provider,
+        &websocket_session,
         token,
         &connection_key,
         &body,
@@ -1080,18 +1076,14 @@ where
             return Err(error);
         }
     };
-    let continuation = provider
-        .websocket_session
-        .lock()
-        .await
-        .prepare_continuation(
-            provider,
-            token,
-            &body,
-            stable_client_conversation_id,
-            checked_out_connection_id,
-            request_id,
-        );
+    let continuation = websocket_session.lock().await.prepare_continuation(
+        provider,
+        token,
+        &body,
+        stable_client_conversation_id,
+        checked_out_connection_id,
+        request_id,
+    );
     let upstream_send_body_bytes =
         serde_json::to_vec(&continuation.send_body).map_or(0, |bytes| bytes.len());
     let continuation_used = continuation.used;
@@ -1125,8 +1117,7 @@ where
     ) {
         Ok(request_text) => request_text,
         Err(error) => {
-            provider
-                .websocket_session
+            websocket_session
                 .lock()
                 .await
                 .fail_continuation_for_connection(&continuation, checked_out_connection_id);
@@ -1155,21 +1146,28 @@ where
     // One budget covers sending and every prelude/control frame. Individual
     // ping/pong or metadata messages must not extend startup indefinitely.
     let startup = tokio::time::timeout(startup_timeout, async {
-        send_websocket_request(&mut connection, request_text, idle_timeout)
-            .await
-            .map_err(|error| {
-                ChatGptWebSocketStartError::with_phase(error, true, ChatGptWebSocketPhase::Send)
-            })?;
+        let mut early_events = send_websocket_request(
+            &mut connection,
+            request_text,
+            idle_timeout,
+            &mut startup_phase,
+        )
+        .await?
+        .into_iter();
         startup_phase = ChatGptWebSocketPhase::FirstEvent;
         loop {
-            let event = read_next_json_event(&mut connection.stream, idle_timeout, true)
-                .await
-                .map_err(|mut error| {
-                    if error.message_too_large() && !startup_events.is_empty() {
-                        error.fallback_allowed = false;
-                    }
-                    error
-                })?;
+            let event = if let Some(event) = early_events.next() {
+                event
+            } else {
+                read_next_json_event(&mut connection.stream, idle_timeout, true)
+                    .await
+                    .map_err(|mut error| {
+                        if error.message_too_large() && !startup_events.is_empty() {
+                            error.fallback_allowed = false;
+                        }
+                        error
+                    })?
+            };
             if websocket_event_can_emit_downstream_sse(&event) {
                 return Ok(event);
             }
@@ -1203,7 +1201,7 @@ where
     .unwrap_or_else(|_| {
         Err(ChatGptWebSocketStartError::with_phase(
             ProviderError::Timeout,
-            true,
+            startup_phase != ChatGptWebSocketPhase::AfterFirstEvent,
             startup_phase,
         ))
     });
@@ -1224,8 +1222,7 @@ where
                 "ChatGPT websocket startup did not complete"
             );
             if continuation_error_allows_sse_fallback(&continuation, &error.error) {
-                provider
-                    .websocket_session
+                websocket_session
                     .lock()
                     .await
                     .fail_continuation_for_connection(&continuation, checked_out_connection_id);
@@ -1242,8 +1239,7 @@ where
                 error.fallback_allowed = true;
                 return Err(error);
             }
-            provider
-                .websocket_session
+            websocket_session
                 .lock()
                 .await
                 .fail_continuation_for_connection(&continuation, checked_out_connection_id);
@@ -1254,8 +1250,7 @@ where
     let (tx_event, rx_event) = mpsc::channel::<Result<Value, ProviderError>>(1600);
     for startup_event in startup_events {
         if tx_event.send(Ok(startup_event)).await.is_err() {
-            provider
-                .websocket_session
+            websocket_session
                 .lock()
                 .await
                 .fail_continuation_for_connection(&continuation, checked_out_connection_id);
@@ -1266,8 +1261,7 @@ where
         }
     }
     if tx_event.send(Ok(first_event.clone())).await.is_err() {
-        provider
-            .websocket_session
+        websocket_session
             .lock()
             .await
             .fail_continuation_for_connection(&continuation, checked_out_connection_id);
@@ -1277,26 +1271,24 @@ where
         ));
     }
 
-    let websocket_session = provider.websocket_session.clone();
     let runtime_ids = provider.runtime_ids_handle();
-    let websocket_http_fallback = provider.websocket_http_fallback_handle();
+    let websocket = Arc::clone(&provider.websocket);
     let (abort_tx, mut abort_rx) = watch::channel(false);
     tokio::spawn(async move {
+        let server_failure = |retry_after| {
+            rotate_chatgpt_runtime_ids_after_server_error(&runtime_ids, request_id, "websocket");
+            websocket
+                .lock()
+                .expect("websocket state lock poisoned")
+                .fall_back(&websocket_session, false, retry_after, request_id);
+        };
         if first_event_terminal {
             let server_error = super::chatgpt_event_is_server_error(&first_event);
             if server_error {
-                rotate_chatgpt_runtime_ids_after_server_error(
-                    &runtime_ids,
-                    request_id,
-                    "websocket",
+                server_failure(
+                    crate::responses::native_failure_metadata(&first_event)
+                        .and_then(|meta| meta.retry_after),
                 );
-                ChatGptProvider::activate_websocket_http_fallback(
-                    &websocket_http_fallback,
-                    request_id,
-                    "websocket",
-                    "upstream server_error",
-                );
-                websocket_session.lock().await.clear_volatile_state();
                 close_or_release_websocket(connection.stream).await;
             } else {
                 complete_and_store_connection(
@@ -1344,18 +1336,7 @@ where
                             if terminal {
                                 let server_error = super::chatgpt_event_is_server_error(&event);
                                 if server_error {
-                                    rotate_chatgpt_runtime_ids_after_server_error(
-                                        &runtime_ids,
-                                        request_id,
-                                        "websocket",
-                                    );
-                                    ChatGptProvider::activate_websocket_http_fallback(
-                                        &websocket_http_fallback,
-                                        request_id,
-                                        "websocket",
-                                        "upstream server_error",
-                                    );
-                                    websocket_session.lock().await.clear_volatile_state();
+                                    server_failure(crate::responses::native_failure_metadata(&event).and_then(|meta| meta.retry_after));
                                     close_or_release_websocket(connection.stream).await;
                                 } else {
                                     complete_and_store_connection(
@@ -1385,18 +1366,7 @@ where
                                     checked_out_connection_id,
                                 );
                             if server_error {
-                                rotate_chatgpt_runtime_ids_after_server_error(
-                                    &runtime_ids,
-                                    request_id,
-                                    "websocket",
-                                );
-                                ChatGptProvider::activate_websocket_http_fallback(
-                                    &websocket_http_fallback,
-                                    request_id,
-                                    "websocket",
-                                    "upstream server_error",
-                                );
-                                websocket_session.lock().await.clear_volatile_state();
+                                server_failure(error.error.upstream_metadata().and_then(|meta| meta.retry_after));
                             }
                             let _ = tx_event.send(Err(error.error)).await;
                             return;
@@ -1425,13 +1395,14 @@ where
 
 async fn checkout_connection(
     provider: &ChatGptProvider,
+    websocket_session: &super::WebSocketSession,
     token: &ChatGptToken,
     key: &WebSocketConnectionKey,
     body: &Value,
     stable_client_conversation_id: Option<&str>,
 ) -> Result<(ChatGptWsConnection, bool, Option<u64>), ChatGptWebSocketStartError> {
     let cached = {
-        let mut session = provider.websocket_session.lock().await;
+        let mut session = websocket_session.lock().await;
         let preferred_connection_id =
             session.preferred_connection_id(provider, token, body, stable_client_conversation_id);
         session.take_fresh(key, preferred_connection_id)
@@ -1534,7 +1505,7 @@ fn websocket_headers(
     token: &ChatGptToken,
     body: &Value,
 ) -> Result<HeaderMap, ChatGptWebSocketStartError> {
-    let mut headers = HeaderMap::new();
+    let mut headers = provider.translated_responses_headers();
     let authorization = format!("Bearer {}", token.access_token);
     let runtime_ids = provider.runtime_ids_snapshot();
     let session_id = super::responses::codex_client_metadata_value(body, "session_id")
@@ -2141,28 +2112,98 @@ async fn send_websocket_request(
     connection: &mut ChatGptWsConnection,
     request_text: String,
     idle_timeout: Duration,
-) -> Result<(), ProviderError> {
+    phase: &mut ChatGptWebSocketPhase,
+) -> Result<Vec<Value>, ChatGptWebSocketStartError> {
+    let send_error =
+        |error| ChatGptWebSocketStartError::with_phase(error, true, ChatGptWebSocketPhase::Send);
     if let Some(limit) = connection.max_message_bytes
         && request_text.len() > limit
     {
-        return Err(ProviderError::RequestTooLarge(format!(
+        return Err(send_error(ProviderError::RequestTooLarge(format!(
             "ChatGPT websocket request has {} bytes and exceeds the peer's {limit}-byte message limit",
             request_text.len(),
-        )));
+        ))));
     }
-    tokio::time::timeout(
-        idle_timeout,
-        send_websocket_text(&mut connection.stream, request_text),
-    )
-    .await
-    .map_err(|_| ProviderError::Timeout)?
-    .map_err(|error| {
-        ProviderError::Network(format!("failed to send ChatGPT websocket request: {error}"))
+    tokio::time::timeout(idle_timeout, async {
+        let (mut writer, mut reader) = (&mut connection.stream).split();
+        let upload = send_websocket_text(&mut writer, request_text);
+        tokio::pin!(upload);
+        let mut early_events = Vec::new();
+        let mut buffered_bytes = 0;
+        let mut write_failure = None;
+        // A peer may stop reading mid-frame to reject the upload. Give writes
+        // priority, and after a broken pipe inspect only immediately ready replies.
+        for _ in 0..CHATGPT_WEBSOCKET_STARTUP_MAX_EVENTS {
+            let incoming = if write_failure.is_some() {
+                reader.next().now_or_never().flatten()
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut upload => match result {
+                        Ok(()) => return Ok(early_events),
+                        Err(error) => {
+                            write_failure = Some(error);
+                            continue;
+                        }
+                    },
+                    incoming = reader.next() => incoming,
+                }
+            };
+            let Some(Ok(message)) = incoming else {
+                break;
+            };
+            match message {
+                Message::Text(text) => {
+                    let event = parse_text_event(&text, true)?;
+                    if event["type"] == "response.failed"
+                        && let Some(error) = crate::responses::responses_error_event(&event)
+                    {
+                        return Err(ChatGptWebSocketStartError::new(error, false));
+                    }
+                    let started = websocket_event_can_emit_downstream_sse(&event);
+                    buffered_bytes += text.len();
+                    early_events.push(event);
+                    if started {
+                        *phase = ChatGptWebSocketPhase::AfterFirstEvent;
+                        break;
+                    }
+                    if buffered_bytes >= CHATGPT_WEBSOCKET_STARTUP_MAX_BYTES {
+                        break;
+                    }
+                }
+                Message::Close(frame) => {
+                    return Err(websocket_close_error(frame, early_events.is_empty()));
+                }
+                Message::Binary(_) => return Err(unexpected_binary_event()),
+                // tungstenite queues the pong and flushes it on the next read or write.
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        let result = match write_failure {
+            Some(error) => Err(error),
+            None => upload.await,
+        };
+        result.map_err(|error| {
+            let mut failure = send_error(ProviderError::Network(format!(
+                "failed to send ChatGPT websocket request: {error}"
+            )));
+            failure.fallback_allowed = early_events.is_empty();
+            failure
+        })?;
+        Ok(early_events)
     })
+    .await
+    .map_err(|_| {
+        ChatGptWebSocketStartError::with_phase(
+            ProviderError::Timeout,
+            *phase != ChatGptWebSocketPhase::AfterFirstEvent,
+            *phase,
+        )
+    })?
 }
 
 async fn send_websocket_text(
-    stream: &mut ChatGptWsStream,
+    stream: &mut (impl Sink<Message, Error = WsError> + Unpin),
     request_text: String,
 ) -> Result<(), WsError> {
     if request_text.len() <= CHATGPT_WEBSOCKET_SEND_FRAME_BYTES {
@@ -2226,42 +2267,8 @@ async fn read_next_json_event(
 
         match message {
             Message::Text(text) => return parse_text_event(&text, before_first_event),
-            Message::Binary(_) => {
-                return Err(ChatGptWebSocketStartError::with_phase(
-                    ProviderError::UpstreamError {
-                        status: 200,
-                        body: "unexpected binary ChatGPT websocket event".to_string(),
-                    },
-                    false,
-                    ChatGptWebSocketPhase::Protocol,
-                ));
-            }
-            Message::Close(frame) => {
-                if frame
-                    .as_ref()
-                    .is_some_and(|frame| frame.code == CloseCode::Size)
-                {
-                    return Err(ChatGptWebSocketStartError::with_phase(
-                        ProviderError::RequestTooLarge(
-                            "ChatGPT websocket peer rejected the message size (1009)".into(),
-                        ),
-                        before_first_event,
-                        websocket_read_phase(before_first_event),
-                    ));
-                }
-                let reason = frame
-                    .as_ref()
-                    .map(|frame| frame.reason.to_string())
-                    .filter(|reason| !reason.is_empty())
-                    .unwrap_or_else(|| "no close reason".to_string());
-                return Err(ChatGptWebSocketStartError::with_phase(
-                    ProviderError::Network(format!(
-                        "ChatGPT websocket closed before response.completed: {reason}"
-                    )),
-                    before_first_event,
-                    websocket_read_phase(before_first_event),
-                ));
-            }
+            Message::Binary(_) => return Err(unexpected_binary_event()),
+            Message::Close(frame) => return Err(websocket_close_error(frame, before_first_event)),
             Message::Ping(payload) => {
                 stream.send(Message::Pong(payload)).await.map_err(|error| {
                     ChatGptWebSocketStartError::with_phase(
@@ -2276,6 +2283,44 @@ async fn read_next_json_event(
             Message::Pong(_) | Message::Frame(_) => {}
         }
     }
+}
+
+fn unexpected_binary_event() -> ChatGptWebSocketStartError {
+    ChatGptWebSocketStartError::new(
+        ProviderError::UpstreamError {
+            status: 200,
+            body: "unexpected binary ChatGPT websocket event".to_string(),
+        },
+        false,
+    )
+}
+
+fn websocket_close_error(
+    frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+    before_first_event: bool,
+) -> ChatGptWebSocketStartError {
+    let error = if frame
+        .as_ref()
+        .is_some_and(|frame| frame.code == CloseCode::Size)
+    {
+        ProviderError::RequestTooLarge(
+            "ChatGPT websocket peer rejected the message size (1009)".into(),
+        )
+    } else {
+        let reason = frame
+            .as_ref()
+            .map(|frame| frame.reason.as_str())
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("no close reason");
+        ProviderError::Network(format!(
+            "ChatGPT websocket closed before response.completed: {reason}"
+        ))
+    };
+    ChatGptWebSocketStartError::with_phase(
+        error,
+        before_first_event,
+        websocket_read_phase(before_first_event),
+    )
 }
 
 fn websocket_read_phase(before_first_event: bool) -> ChatGptWebSocketPhase {
@@ -2454,6 +2499,71 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn blocked_upload_honors_peer_rejections_before_the_write_timeout() {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+
+        for (prelude, size_close) in [(false, true), (true, true), (false, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let server = tokio::spawn(async move {
+                // Consume only the frame header and leave the upload blocked.
+                let mut header = [0; 14];
+                socket.read_exact(&mut header).await.unwrap();
+                let mut peer = WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
+                peer.send(Message::Ping(Bytes::new())).await.unwrap();
+                if prelude {
+                    peer.send(Message::Text(r#"{"type":"codex.rate_limits"}"#.into()))
+                        .await
+                        .unwrap();
+                }
+                if size_close {
+                    peer.close(Some(CloseFrame {
+                        code: CloseCode::Size,
+                        reason: "limit".into(),
+                    }))
+                    .await
+                    .unwrap();
+                } else {
+                    peer.send(Message::Text(
+                        r#"{"type":"error","status":429,"error":{"code":"rate_limit_exceeded"}}"#
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                peer
+            });
+            let mut connection = ChatGptWsConnection {
+                stream: WebSocketStream::from_raw_socket(
+                    MaybeTlsStream::Plain(client),
+                    Role::Client,
+                    None,
+                )
+                .await,
+                max_message_bytes: None,
+            };
+            let error = send_websocket_request(
+                &mut connection,
+                "a".repeat(12 * CHATGPT_WEBSOCKET_SEND_FRAME_BYTES),
+                Duration::from_secs(3),
+                &mut ChatGptWebSocketPhase::Send,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.fallback_allowed, size_close && !prelude);
+            if size_close {
+                assert!(error.message_too_large(), "{error:?}");
+            } else {
+                assert_eq!(error.error.upstream_metadata().unwrap().status, 429);
+            }
+            drop(server.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::result_large_err,
         reason = "tungstenite handshake callbacks use its HTTP error response"
@@ -2505,12 +2615,18 @@ mod tests {
             &mut connection,
             format!("{request}a"),
             Duration::from_secs(2),
+            &mut ChatGptWebSocketPhase::Send,
         )
         .await;
-        assert!(matches!(oversized, Err(ProviderError::RequestTooLarge(_))));
-        send_websocket_request(&mut connection, request, Duration::from_secs(2))
-            .await
-            .unwrap();
+        assert!(oversized.unwrap_err().message_too_large());
+        send_websocket_request(
+            &mut connection,
+            request,
+            Duration::from_secs(2),
+            &mut ChatGptWebSocketPhase::Send,
+        )
+        .await
+        .unwrap();
         server.await.unwrap();
     }
 

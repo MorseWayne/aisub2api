@@ -11,6 +11,7 @@ async fn default_lane_policy_applies_without_overrides_and_precedes_remote_lane_
         ("gpt-6-astra", false),
         ("gpt-6.2-sol", false),
         ("gpt-6.2-astra", false),
+        ("gpt-6.3-astra", false),
         ("gpt-6-luna", true),
     ];
     for online_catalog in [false, true] {
@@ -89,6 +90,7 @@ async fn default_lane_policy_respects_user_choices_and_leaves_other_models_on_au
         ("gpt-5.6-sol", true),
         ("gpt-6.2-sol", true),
         ("gpt-6.2-astra", true),
+        ("gpt-6.3-astra", true),
         ("gpt-6-luna", false),
     ] {
         provider.chatgpt_config.model_capabilities.insert(
@@ -169,6 +171,7 @@ async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
         ("gpt-6.1-terra", true, "max"),
         ("gpt-6.2-sol", false, "xhigh"),
         ("gpt-6.2-astra", false, "xhigh"),
+        ("gpt-6.3-astra", false, "xhigh"),
     ] {
         let mut request: MessagesRequest = serde_json::from_value(json!({
             "model": model, "messages":[{"role":"user","content":"hi"}],
@@ -212,6 +215,47 @@ async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
         assert_eq!(info.capabilities.limits.context_window, Some(872_000));
         assert!(body.get("service_tier").is_none());
     }
+}
+
+#[tokio::test]
+async fn astra_63_maps_persistent_after_catalog_effort_selection() {
+    let provider = tests::test_chatgpt_provider("http://127.0.0.1:1/responses".into()).await;
+    let model = "gpt-6.3-astra";
+    let info = provider.model_info(model).unwrap();
+    assert!(info.capabilities.modalities.input.image.is_supported());
+    let request = serde_json::from_value(json!({
+        "model": model, "messages":[{"role":"user","content":"hi"}],
+        "reasoning_effort":"persistent"
+    }))
+    .unwrap();
+    let body = responses::build_body_with_context(
+        &request,
+        DEFAULT_CHATGPT_INSTRUCTIONS,
+        responses::CodexRequestContext {
+            model: Some(&info),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(body["reasoning"]["effort"], "disabled");
+    let mut native = json!({
+        "reasoning":{"effort":"persistent", "summary":"auto"},
+        "input":[
+            {"type":"configuration_update","reasoning":{"effort":"persistent"}},
+            {"type":"configuration_update","reasoning":{"effort":"ultra"}},
+            {"type":"configuration_update","reasoning":{"effort":8192}},
+            {"type":"future_item","reasoning":{"effort":"ultra"}}
+        ]
+    });
+    normalize_chatgpt_native_reasoning(&mut native, "chatgpt/gpt-6.3-astra");
+    assert_eq!(
+        native["reasoning"],
+        json!({"effort":"disabled", "summary":"auto"})
+    );
+    assert_eq!(native["input"][0]["reasoning"]["effort"], "disabled");
+    assert_eq!(native["input"][1]["reasoning"]["effort"], "xhigh");
+    assert_eq!(native["input"][2]["reasoning"]["effort"], 8192);
+    assert_eq!(native["input"][3]["reasoning"]["effort"], "ultra");
 }
 
 #[tokio::test]

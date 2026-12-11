@@ -19,7 +19,7 @@
 - **Convert subscriptions into APIs**: Use existing ChatGPT/Codex and GitHub Copilot subscriptions through OAuth without maintaining another API key for the same access.
 - **Preserve agent protocol semantics**: Handle Anthropic Messages, OpenAI Chat Completions/Responses, tool calls, thinking, streaming events, and Codex request behavior instead of merely forwarding HTTP.
 - **Route across providers**: The same endpoint can also use OpenAI, Anthropic, OpenRouter, Google, and private compatible services.
-- **Extend Claude Code context**: Eligible ChatGPT models get virtual 1M projection, an 872K fallback window for all ten built-in models, local context preflight, and automatic compaction signals.
+- **Extend Claude Code context**: Eligible ChatGPT models get virtual 1M projection, model-specific fallback windows, local context preflight, and automatic compaction signals.
 - **Respect model capabilities**: Model aliases and reasoning-effort choices follow real capability metadata instead of sending unsupported values.
 - **Operate with confidence**: Built-in TUI dashboard, persistent SQLite metrics, rate limits, concurrency controls, hot reload, daemon mode, and request deduplication.
 - **Deploy one file**: A native Rust binary for both local workstations and shared team gateways.
@@ -282,18 +282,26 @@ the public API's 1,050,000-token context and 128,000-token output limit. Message
 requests for this model also use Responses.
 
 The ChatGPT subscription provider advertises the account catalog's
-`max_context_window` for its ten built-in models and other GPT-5.6 variants.
+`max_context_window` for all eleven built-in models and other GPT-5.6 variants.
 It uses `context_window` when the catalog omits a valid maximum. A per-model
 `model_capabilities` override takes precedence. Without the online catalog,
-all ten built-in models default to **872,000 tokens**.
+all eleven models default to **872,000 tokens**.
 
 On December 3, 2026, native Responses requests through a ChatGPT subscription
-processed at least 872,059 input tokens on each of the ten models and returned
+processed at least 872,059 input tokens on each of the first ten models and returned
 random markers from the start, middle, and end of each input. This establishes
 a working input size for that account. Claude Code's virtual 1M mode also
 reserves room for compaction and applies the account catalog's input thresholds.
 
-Both GPT-6.2 models default to Full under `responses_lite = "auto"` and map Ultra to an upstream `xhigh` effort.
+On December 12, GPT-6.3 Astra processed 872,127 input tokens on the Full lane
+and returned all three markers in order. A separate request returned two
+independent function calls in one response. [Verification details](docs/reviews/2026-12-12-codex-upstream-alignment.md)
+
+Both GPT-6.2 models and GPT-6.3 Astra default to Full under `responses_lite = "auto"`
+and map Ultra to `xhigh`. For GPT-6.3 Astra, Codex manages Persistent task
+instructions and deadlines across tool calls. The ChatGPT adapter maps the
+Persistent preset to `disabled` for the wire request. The client runs the task loop.
+
 Service tiers are sent only when requested or configured; an explicit `flex`
 tier is retained even when the catalog omits it. Flex capacity failures return
 503 with `x-should-retry: false` before streaming begins.
@@ -301,9 +309,12 @@ tier is retained even when the catalog omits it. Flex capacity failures return
 Responses failures retain server retry advice and request IDs. HTTP retry delays
 over five seconds are returned to the caller. Unknown incomplete-response reasons
 are errors on translated Messages/Chat streams. Native Responses preserves the
-original terminal event and structured error codes. API key, project, and
-organization spend limits keep their native HTTP 429 status and skip upstream
-retries. Token-limit and
+original terminal event and structured error codes. API key, project, organization
+and gateway spend limits keep HTTP 429 and skip retries. Gateway errors retain
+the `usage_limit_reached` type, `spend_limit_reached` code and administrator guidance.
+Native requests forward `x-codex-exclude` and `x-codex-exclude-stream-fields`.
+Translated ChatGPT requests use Codex's stream exclusions on SSE and WebSocket.
+Token-limit and
 content-filter finish reasons retain their existing mappings. Terminal SSE events
 close the upstream read without waiting for the server to close its socket.
 Model-not-found and audio-validation failures are terminal across HTTP, SSE,
@@ -332,7 +343,7 @@ before enabling Full for particular models.
 Upgrading enables startup recovery and error diagnostics automatically; no token
 migration or Claude Code environment changes are required for these fixes.
 With the default `responses_lite = "auto"`, `gpt-5.6-sol`, `gpt-6.1-sol`,
-`gpt-6-astra`, `gpt-6.2-sol`, and `gpt-6.2-astra` use Full, while `gpt-6-luna`
+`gpt-6-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.3-astra` use Full, while `gpt-6-luna`
 uses Lite. No per-model configuration
 is required for these defaults. Other models retain their catalog-based lane
 selection. Full permits parallel tools while respecting the model's parallel
@@ -369,11 +380,13 @@ other consumers of a shared request can continue. ChatGPT clients retain only th
 upstream `__oailb` routing cookie on known HTTPS/WSS ChatGPT hosts, shared between
 the provider's HTTP and WebSocket transports. WebSocket connections and
 continuations are isolated by credential ownership and routing configuration. Model caches are
-invalidated when their provider or authentication scope changes. When upgrading a v2 capability cache, the proxy refreshes the seven built-in GPT-6 series
-entries that previously preferred the active window. Other v2 entries remain available.
-With `transport = "auto"`, a fallback-eligible WebSocket failure switches that
-provider instance to HTTP/SSE until the provider is reloaded; there is no timed
-WebSocket recovery or `generate=false` prewarm path.
+invalidated when their provider or authentication scope changes. The proxy refreshes
+GPT-6 series entries from v2 capability caches and the GPT-6.3 Astra entry from
+v3 caches to pick up the expanded window.
+With `transport = "auto"`, transient WebSocket failures switch the provider to
+HTTP/SSE for five minutes or a longer upstream `Retry-After`. The next request
+after that delay opens a fresh WebSocket with full input. An HTTP 426 upgrade
+rejection keeps the provider on SSE until reload. Size limits apply per request.
 
 WebSocket startup has a 30-second total budget for sending the request and
 receiving its first response event; ping/pong and prelude metadata do not extend

@@ -144,6 +144,11 @@ async fn mock_responses(headers: HeaderMap, Json(payload): Json<serde_json::Valu
         == Some(true)
     {
         assert_eq!(payload["max_output_tokens"], 512);
+        assert_eq!(headers["x-codex-exclude"], "tools,usage.attribution");
+        assert_eq!(
+            headers["x-codex-exclude-stream-fields"],
+            "delta.sequence_number,reasoning.added.encrypted_content"
+        );
         assert_eq!(payload["temperature"], 0.2);
         assert_eq!(payload["top_p"], 0.9);
         assert_eq!(payload["text"]["format"]["type"], "json_schema");
@@ -207,6 +212,10 @@ async fn mock_responses(headers: HeaderMap, Json(payload): Json<serde_json::Valu
         .status(200)
         .header("content-type", "text/event-stream")
         .header("x-request-id", "req-native")
+        .header("x-oai-request-id", "req-oai")
+        .header("x-openai-request-id", "req-openai")
+        .header("x-ms-request-id", "req-ms")
+        .header("cf-ray", "ray-native")
         .header("openai-model", "gpt-5.6-sol")
         .header("x-codex-primary-used-percent", "42")
         .header("set-cookie", "upstream-secret=do-not-forward")
@@ -330,6 +339,57 @@ async fn upstream_validation_errors_preserve_messages_recovery_contract() {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["message"], message);
+}
+
+#[tokio::test]
+async fn native_responses_keeps_gateway_spend_limit_guidance() {
+    let mock = Router::new().route(
+        "/responses",
+        post(|| async {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("x-ms-request-id", "req-gateway")
+                .header("x-codex-active-limit", "codex_team")
+                .header("x-codex-team-primary-reset-at", "1800000000")
+                .header("x-codex-team-internal", "internal")
+                .header("x-codex-primary-used-percent", "100")
+                .header("x-codex-private", "internal")
+                .body(Body::from(
+                    json!({"error":{
+                        "type":"usage_limit_reached", "code":"spend_limit_reached",
+                        "message":"Contact the team administrator."
+                    }})
+                    .to_string(),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let proxy = start_proxy(test_settings(&upstream, "test-token")).await;
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/responses"))
+        .header("x-api-key", "test-token")
+        .json(&json!({"model":"openai/gpt-4", "input":"hi", "stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    assert_eq!(response.headers()["x-request-id"], "req-gateway");
+    assert_eq!(response.headers()["x-codex-active-limit"], "codex_team");
+    assert_eq!(
+        response.headers()["x-codex-team-primary-reset-at"],
+        "1800000000"
+    );
+    assert!(!response.headers().contains_key("x-codex-team-internal"));
+    assert_eq!(response.headers()["x-codex-primary-used-percent"], "100");
+    assert!(!response.headers().contains_key("x-codex-private"));
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
+    assert_eq!(body["error"]["code"], "spend_limit_reached");
+    assert_eq!(body["error"]["message"], "Contact the team administrator.");
 }
 
 #[tokio::test]
@@ -937,6 +997,11 @@ async fn test_openai_responses_streaming_preserves_structured_outputs_request() 
         .post(format!("{proxy_url}/v1/responses"))
         .header("x-api-key", "test-token")
         .header("x-codex-turn-state", "turn-state-1")
+        .header("x-codex-exclude", "tools,usage.attribution")
+        .header(
+            "x-codex-exclude-stream-fields",
+            "delta.sequence_number,reasoning.added.encrypted_content",
+        )
         .header("cookie", "downstream-secret=do-not-forward")
         .json(&json!({
             "model": "gpt-4",
@@ -967,6 +1032,10 @@ async fn test_openai_responses_streaming_preserves_structured_outputs_request() 
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-request-id"], "req-native");
+    assert_eq!(response.headers()["x-oai-request-id"], "req-oai");
+    assert_eq!(response.headers()["x-openai-request-id"], "req-openai");
+    assert_eq!(response.headers()["x-ms-request-id"], "req-ms");
+    assert_eq!(response.headers()["cf-ray"], "ray-native");
     assert_eq!(response.headers()["openai-model"], "gpt-5.6-sol");
     assert_eq!(response.headers()["x-codex-primary-used-percent"], "42");
     assert!(response.headers().get("set-cookie").is_none());

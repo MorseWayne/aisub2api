@@ -1114,6 +1114,7 @@ mod tests {
                 Some(UpstreamErrorMetadata {
                     status: 429,
                     code: None,
+                    error_type: None,
                     retry_after: Some(5),
                     request_id: Some("req_123".to_string()),
                     message: Some("slow down".to_string()),

@@ -593,15 +593,25 @@ pub(crate) fn is_non_retryable_rate_limit_error_body(body: &str) -> bool {
     serde_json::from_str::<Value>(body)
         .ok()
         .is_some_and(|value| {
-            NON_RETRYABLE_RATE_LIMIT_BODY_POINTERS
-                .iter()
-                .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-                .any(value_contains_non_retryable_rate_limit)
+            is_gateway_spend_limit(&value)
+                || NON_RETRYABLE_RATE_LIMIT_BODY_POINTERS
+                    .iter()
+                    .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
+                    .any(value_contains_non_retryable_rate_limit)
         })
+}
+
+fn is_gateway_spend_limit(value: &Value) -> bool {
+    value["error"]["type"] == "usage_limit_reached"
+        && value["error"]["code"] == "spend_limit_reached"
 }
 
 pub(crate) fn upstream_error_code(body: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(body).ok()?;
+    error_code_from_json(&value)
+}
+
+fn error_code_from_json(value: &Value) -> Option<String> {
     [
         "/error/code",
         "/detail/code",
@@ -796,9 +806,23 @@ pub fn upstream_error_metadata_from_parts(
     body: &str,
     message: String,
 ) -> UpstreamErrorMetadata {
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let message = if status == 429 && is_gateway_spend_limit(&parsed) {
+        parsed["error"]["message"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("Spend limit reached. Contact your administrator to request more access.")
+            .to_owned()
+    } else {
+        message
+    };
     UpstreamErrorMetadata {
         status,
-        code: upstream_error_code(body).or_else(|| {
+        error_type: parsed["error"]["type"]
+            .as_str()
+            .filter(|kind| valid_upstream_error_code(kind))
+            .map(str::to_owned),
+        code: error_code_from_json(&parsed).or_else(|| {
             header_value_from_any(headers, UPSTREAM_ERROR_CODE_HEADERS)
                 .filter(|code| valid_upstream_error_code(code))
         }),
@@ -810,22 +834,47 @@ pub fn upstream_error_metadata_from_parts(
     }
 }
 
-fn upstream_request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+pub(crate) fn upstream_request_id_from_headers(headers: &HeaderMap) -> Option<String> {
     header_value_from_any(
         headers,
         &[
-            "request-id",
             "x-request-id",
             "x-oai-request-id",
             "x-openai-request-id",
-            "openai-request-id",
             "x-ms-request-id",
+            "request-id",
+            "openai-request-id",
             "cf-ray",
         ],
     )
 }
 
 fn safe_upstream_error_headers(headers: &reqwest::header::HeaderMap) -> Vec<UpstreamErrorHeader> {
+    // The active Codex limit can name a separate quota window, e.g. codex_team.
+    let active_limit = header_value(headers, "x-codex-active-limit")
+        .map(|name| name.to_ascii_lowercase().replace('_', "-"))
+        .filter(|name| name.starts_with("codex-"));
+    let limit_headers = headers.keys().map(HeaderName::as_str).filter(|name| {
+        let Some(rest) = name.strip_prefix("x-") else {
+            return false;
+        };
+        std::iter::once("codex")
+            .chain(active_limit.as_deref())
+            .any(|limit| {
+                matches!(
+                    rest.strip_prefix(limit),
+                    Some(
+                        "-limit-name"
+                            | "-primary-used-percent"
+                            | "-primary-window-minutes"
+                            | "-primary-reset-at"
+                            | "-secondary-used-percent"
+                            | "-secondary-window-minutes"
+                            | "-secondary-reset-at"
+                    )
+                )
+            })
+    });
     [
         "request-id",
         "x-request-id",
@@ -846,8 +895,14 @@ fn safe_upstream_error_headers(headers: &reqwest::header::HeaderMap) -> Vec<Upst
         "x-ratelimit-limit-tokens",
         "x-ratelimit-remaining-tokens",
         "x-ratelimit-reset-tokens",
+        "x-codex-active-limit",
+        "x-codex-rate-limit-reached-type",
+        "x-codex-credits-has-credits",
+        "x-codex-credits-unlimited",
+        "x-codex-credits-balance",
     ]
     .into_iter()
+    .chain(limit_headers)
     .filter_map(|name| {
         header_value(headers, name).map(|value| UpstreamErrorHeader {
             name: name.to_string(),
@@ -1396,11 +1451,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_spend_limit_bodies_stop_retries_before_the_next_request() {
-        for code in SPEND_LIMIT_CODES
+    async fn spend_limit_bodies_stop_retries_before_the_next_request() {
+        for (code, error_type, terminal) in SPEND_LIMIT_CODES
             .iter()
-            .copied()
-            .chain(["rate_limit_exceeded"])
+            .map(|&code| (code, "rate_limit_error", true))
+            .chain([
+                ("spend_limit_reached", "usage_limit_reached", true),
+                ("spend_limit_reached", "rate_limit_error", false),
+                ("rate_limit_exceeded", "usage_limit_reached", false),
+            ])
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -1408,7 +1467,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 1024];
                 assert!(socket.read(&mut request).await.unwrap() > 0);
-                let body = serde_json::json!({"error": {"code": code, "message": "fixture"}});
+                let body = serde_json::json!({"error": {"code": code, "type": error_type, "message": " "}});
                 let response = format!(
                     "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nX-Request-Id: req-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.to_string().len(),
@@ -1429,7 +1488,7 @@ mod tests {
             });
             let request = reqwest::Client::new().get(format!("http://{address}/"));
             let result = send_upstream_request(request).await;
-            if is_spend_limit_code(code) {
+            if terminal {
                 let error = result.unwrap_err();
                 assert!(matches!(
                     error.without_upstream_metadata(),
@@ -1441,6 +1500,15 @@ mod tests {
                     (429, Some(code))
                 );
                 assert_eq!(metadata.request_id.as_deref(), Some("req-test"));
+                if code == "spend_limit_reached" {
+                    assert!(
+                        metadata
+                            .message
+                            .as_deref()
+                            .unwrap()
+                            .contains("administrator")
+                    );
+                }
                 assert!(!server.await.unwrap());
             } else {
                 assert_eq!(result.unwrap().status(), StatusCode::OK);
