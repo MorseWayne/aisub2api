@@ -1,5 +1,21 @@
 # Changelog
 
+## v6.0.17 - 2026-12-12
+
+### Added
+
+- ChatGPT now supports GPT-6.3 Astra with an 872,000-token fallback window and the Full Responses lane by default. Explicit window and lane overrides take precedence. Ultra and Persistent presets map to Codex request values. Codex manages the Persistent task loop.
+
+### Changed
+
+- Native Responses forwards Codex stream field exclusions and additional upstream request IDs. Translated ChatGPT requests negotiate smaller streams over HTTP and WebSocket.
+- After a transient WebSocket fallback, Auto mode retries with a fresh connection and full input after five minutes or a longer upstream `Retry-After`. An HTTP 426 upgrade rejection keeps the provider on SSE until reload.
+
+### Fixed
+
+- WebSocket uploads can surface early server rejections while writes are blocked. Size-limit fallback remains scoped to the affected request.
+- Gateway spend limits stop retries and preserve the original HTTP 429, administrator guidance and supported quota headers on native Responses.
+
 ## v6.0.16 - 2026-12-07
 
 ### Fixed
