@@ -22,10 +22,7 @@ pub(super) fn convert_to_openai_chat(req: &MessagesRequest) -> Value {
     }
 
     for msg in &req.messages {
-        let role = match msg.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
+        let role = &msg.role;
 
         match &msg.content {
             MessageContent::Text(text) => {

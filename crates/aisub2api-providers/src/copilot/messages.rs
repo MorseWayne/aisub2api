@@ -26,6 +26,7 @@ pub(super) fn prepare_messages_request(
     request: &mut MessagesRequest,
     effort: Option<&str>,
 ) -> Result<(Value, SanitizeStats), serde_json::Error> {
+    request.lift_instructions_for_messages_api();
     let stats = sanitize_messages(request);
     normalize_for_anthropic_messages(request);
     request.extra.clear();

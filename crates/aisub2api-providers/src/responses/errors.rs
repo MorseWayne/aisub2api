@@ -90,6 +90,12 @@ pub(crate) fn terminal_responses_error(
     message: &str,
 ) -> Option<ProviderError> {
     let error = match (code, status) {
+        ("daybreak_red_strong_session_required", None | Some(403)) => {
+            ProviderError::UpstreamError {
+                status: 403,
+                body: message.to_owned(),
+            }
+        }
         ("context_length_exceeded", None | Some(400)) => {
             ProviderError::RequestTooLarge(message.into())
         }

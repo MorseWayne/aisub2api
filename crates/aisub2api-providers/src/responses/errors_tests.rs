@@ -62,6 +62,29 @@ fn retry_message_fallback_only_applies_to_throttling() {
 }
 
 #[test]
+fn strong_session_requires_sign_in_except_for_explicit_overload() {
+    for status in [None, Some(403), Some(503)] {
+        let event = json!({"type":"error","status":status,"error":{"code":"daybreak_red_strong_session_required","message":"Sign in again"}});
+        let e = responses_error_event(&event).unwrap();
+        assert_eq!(
+            e.upstream_metadata().unwrap().code.as_deref(),
+            Some("daybreak_red_strong_session_required")
+        );
+        if status == Some(503) {
+            assert!(matches!(
+                e.without_upstream_metadata(),
+                ProviderError::Overloaded { .. }
+            ));
+        } else {
+            assert!(matches!(
+                e.without_upstream_metadata(),
+                ProviderError::UpstreamError { status: 403, .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn quota_and_policy_errors_are_terminal_and_flex_retains_its_classification() {
     for code in [
         "credit_balance_exhausted",

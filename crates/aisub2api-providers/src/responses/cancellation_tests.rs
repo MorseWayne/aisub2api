@@ -4,6 +4,75 @@ use tokio::net::TcpListener;
 use tokio::time::{Duration, timeout};
 
 #[tokio::test]
+async fn chunked_cleanup_is_bounded_on_stalled_and_oversized_tails() {
+    timeout(
+        Duration::from_secs(2),
+        drain_chunked_tail(futures::stream::pending::<Result<Vec<u8>, ()>>()),
+    )
+    .await
+    .expect("stalled body must be released");
+    for tail in [vec![0; 64], Vec::new()] {
+        let body =
+            futures::stream::iter([Ok::<_, ()>(tail)]).chain(futures::stream::poll_fn(|_| {
+                panic!("must not poll past the tail budget")
+            }));
+        drain_chunked_tail(body).await;
+    }
+}
+
+/// The upstream deliberately withholds the zero chunk until the application
+/// has received EOF. Draining before closing the channel would deadlock here.
+#[tokio::test]
+async fn completed_chunked_body_publishes_eof_before_recycling_the_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (end, receiver) = tokio::sync::oneshot::channel();
+    let (sent, ack) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        async fn read_request(socket: &mut tokio::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut b = [0; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut b).await.unwrap();
+                assert_ne!(n, 0, "unexpected new connection");
+                buf.extend_from_slice(&b[..n]);
+            }
+        }
+        read_request(&mut socket).await;
+        let event = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n{:x}\r\n{event}\r\n",event.len()).as_bytes()).await.unwrap();
+        receiver.await.unwrap();
+        socket
+            .write_all(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        sent.send(()).unwrap();
+        read_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/");
+    let response = client.get(&url).send().await.unwrap();
+    let mut stream = stream_native_responses_response_with_provider_observer(response, None, 1024);
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(stream.next().await.is_none());
+    end.send(()).unwrap();
+    ack.await.unwrap();
+    // Allow the HTTP reader to observe the already-written terminator.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 204);
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_responses_consumer_closes_idle_upstream_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

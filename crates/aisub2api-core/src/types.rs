@@ -181,6 +181,36 @@ pub struct Message {
 pub enum Role {
     User,
     Assistant,
+    System,
+    Developer,
+}
+
+impl Role {
+    pub fn is_instruction(&self) -> bool {
+        matches!(self, Self::System | Self::Developer)
+    }
+}
+
+impl MessagesRequest {
+    /// Preserve the established top-level-only representation on upstreams
+    /// speaking Anthropic Messages. OpenAI transports keep these turns in place.
+    pub fn lift_instructions_for_messages_api(&mut self) {
+        if !self.messages.iter().any(|m| m.role.is_instruction()) {
+            return;
+        }
+        self.messages = std::mem::take(&mut self.messages)
+            .into_iter()
+            .filter_map(|message| {
+                if !message.role.is_instruction() {
+                    return Some(message);
+                }
+                if let Some(prompt) = system_prompt_from_message_content(message.content) {
+                    append_system_prompt(&mut self.system, prompt);
+                }
+                None
+            })
+            .collect();
+    }
 }
 
 /// Message content: either a single text string or an array of content blocks.

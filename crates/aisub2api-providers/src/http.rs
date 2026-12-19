@@ -885,6 +885,7 @@ fn safe_upstream_error_headers(headers: &reqwest::header::HeaderMap) -> Vec<Upst
         "cf-ray",
         "retry-after-ms",
         "retry-after",
+        "x-should-retry",
         "x-openai-error-code",
         "openai-error-code",
         "x-ratelimit-reason",

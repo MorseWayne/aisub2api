@@ -115,11 +115,16 @@ fn convert_to_responses_inner(
 ) -> Result<Value, ProviderError> {
     let correlation = ResponsesCorrelation::from_request(req);
     let mut input = Vec::new();
-    let current_message_index = req.messages.len().saturating_sub(1);
+    let current_message_index = req
+        .messages
+        .iter()
+        .rposition(|msg| !msg.role.is_instruction())
+        .unwrap_or(0);
     let historical_stats = req
         .messages
         .iter()
         .take(current_message_index)
+        .filter(|m| !m.role.is_instruction())
         .map(message_compression_stats)
         .fold(HistoryCompressionStats::default(), |mut total, stats| {
             total.text_items += stats.text_items;
@@ -141,6 +146,17 @@ fn convert_to_responses_inner(
     };
 
     for (index, msg) in req.messages.iter().enumerate() {
+        if msg.role.is_instruction() {
+            // Chat ingress only creates plain-text instruction turns. They are
+            // not historical tool output and must not be truncated as such.
+            let role = if context.provider_id == Some("chatgpt") {
+                &Role::Developer
+            } else {
+                &msg.role
+            };
+            input.push(json!({"role":role,"content":msg.content}));
+            continue;
+        }
         append_message_items(
             &mut input,
             msg,
@@ -722,10 +738,6 @@ fn text_item_text(text: &str, truncate_if_large: bool) -> String {
 }
 
 fn message_item(role: &Role, text: String) -> Value {
-    let role = match role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-    };
     json!({
         "role": role,
         "content": text,
@@ -733,10 +745,6 @@ fn message_item(role: &Role, text: String) -> Value {
 }
 
 fn message_content_item(role: &Role, content: Vec<Value>) -> Value {
-    let role = match role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-    };
     json!({
         "role": role,
         "content": content,
@@ -1478,6 +1486,11 @@ where
 {
     let (tx, rx) = mpsc::channel::<Result<ProviderEvent, ProviderError>>(64);
     let status = response.status().as_u16();
+    let chunked = response.version() == reqwest::Version::HTTP_11
+        && response
+            .headers()
+            .get(reqwest::header::TRANSFER_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"));
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1528,7 +1541,7 @@ where
                         }
                         if let Some(value) = parse_sse_json(&event) {
                             on_event(&value);
-                            if !forward_responses_event(
+                            match forward_responses_event(
                                 &tx,
                                 &mut converter,
                                 &native_correlation,
@@ -1537,7 +1550,13 @@ where
                             )
                             .await
                             {
-                                return;
+                                Forwarded::More => {}
+                                Forwarded::Complete if chunked => {
+                                    drop(tx); // EOF is independent of transport cleanup.
+                                    drain_chunked_tail(byte_stream).await;
+                                    return;
+                                }
+                                _ => return,
                             }
                         }
                     }
@@ -1552,7 +1571,7 @@ where
                                 saw_done = true;
                             } else if let Some(value) = parse_sse_json(&event) {
                                 on_event(&value);
-                                if !forward_responses_event(
+                                if forward_responses_event(
                                     &tx,
                                     &mut converter,
                                     &native_correlation,
@@ -1560,6 +1579,7 @@ where
                                     preserve_failed_events,
                                 )
                                 .await
+                                    != Forwarded::More
                                 {
                                     return;
                                 }
@@ -1591,7 +1611,7 @@ where
             Ok(Some(event)) if !is_sse_done(&event) => {
                 if let Some(value) = parse_sse_json(&event) {
                     on_event(&value);
-                    if !forward_responses_event(
+                    if forward_responses_event(
                         &tx,
                         &mut converter,
                         &native_correlation,
@@ -1599,6 +1619,7 @@ where
                         preserve_failed_events,
                     )
                     .await
+                        != Forwarded::More
                     {
                         return;
                     }
@@ -1616,7 +1637,12 @@ where
             }
         }
 
-        if converter.started && !converter.stopped && !saw_done {
+        // Some older backends close a complete text stream with [DONE]. That
+        // marker alone cannot finish outstanding client tool arguments.
+        if converter.started
+            && !converter.stopped
+            && (!saw_done || !converter.function_queue.is_empty())
+        {
             let _ = tx
                 .send(Err(ProviderError::Network(
                     "upstream Responses API stream ended before a terminal response event"
@@ -1721,13 +1747,40 @@ fn response_sse_event(data: Value) -> SseEvent {
     SseEvent { event, data }
 }
 
+/// Stop at the first read exceeding the [DONE]-sized allowance or the time
+/// limit. Nothing after the protocol terminal is interpreted or buffered here.
+async fn drain_chunked_tail<B: AsRef<[u8]>, E>(
+    mut body: impl futures::Stream<Item = Result<B, E>> + Unpin,
+) {
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        let mut remaining = b"data: [DONE]\r\n\r\n".len();
+        while let Some(Ok(chunk)) = body.next().await {
+            if chunk.as_ref().is_empty() {
+                break;
+            }
+            let Some(left) = remaining.checked_sub(chunk.as_ref().len()) else {
+                break;
+            };
+            remaining = left;
+        }
+    })
+    .await;
+}
+
+#[derive(PartialEq, Eq)]
+enum Forwarded {
+    More,
+    Complete,
+    Stop,
+}
+
 async fn forward_responses_event(
     tx: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
     converter: &mut ResponsesStreamConverter,
     correlation: &ResponsesCorrelation,
     value: Value,
     preserve_failed_events: bool,
-) -> bool {
+) -> Forwarded {
     let native_failure = preserve_failed_events
         && matches!(
             value["type"].as_str(),
@@ -1735,19 +1788,27 @@ async fn forward_responses_event(
         );
     if !native_failure && let Some(error) = responses_error_event(&value) {
         let _ = tx.send(Err(error)).await;
-        return false;
+        return Forwarded::Stop;
     }
 
     let normalized = converter.process_event(&value);
     let native = correlation.restore_response_event(&value);
-    tx.send(Ok(ProviderEvent::openai_responses(
-        response_sse_event(native),
-        normalized,
-    )))
-    .await
-    .is_ok()
-        && !native_failure
-        && !converter.stopped
+    let delivered = tx
+        .send(Ok(ProviderEvent::openai_responses(
+            response_sse_event(native),
+            normalized,
+        )))
+        .await
+        .is_ok();
+    if !delivered || native_failure {
+        Forwarded::Stop
+    } else if !converter.stopped {
+        Forwarded::More
+    } else if value["type"] == "response.completed" {
+        Forwarded::Complete
+    } else {
+        Forwarded::Stop
+    }
 }
 
 pub(crate) fn notify_stream_metadata(observer: Option<&ProviderRequestObserver>, event: &Value) {
@@ -4041,6 +4102,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_done_is_not_a_terminal_for_unfinished_tools() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"test\",\"call_id\":\"c\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\"}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = response_from_body("text/event-stream", body).await;
+        let events: Vec<_> = stream_responses_response(response).collect().await;
+        assert!(matches!(
+            events.last(),
+            Some(Err(ProviderError::Network(_)))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.as_ref().is_ok_and(|e| e.event == "message_stop"))
+        );
+    }
+
+    #[tokio::test]
     async fn test_stream_response_errors_on_clean_eof_without_terminal_event() {
         let body = concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
@@ -5287,6 +5368,17 @@ mod tests {
         assert!(output.contains("max_current_tool_output_bytes="));
         assert!(output.contains("[... middle of tool output omitted ...]"));
         assert!(output.ends_with("TAIL_SENTINEL"));
+
+        // A trailing developer note must not move the latest tool result into
+        // the historical compression bucket or bypass the current-output cap.
+        let mut with_note = req;
+        with_note.messages.push(Message {
+            role: Role::Developer,
+            content: MessageContent::Text("later".into()),
+        });
+        let with_note = convert_to_responses(&with_note).unwrap();
+        assert_eq!(with_note["input"][0]["output"], output);
+        assert_eq!(with_note["input"][1]["role"], "developer");
         assert!(output.len() <= MAX_CURRENT_TOOL_OUTPUT_BYTES);
     }
 

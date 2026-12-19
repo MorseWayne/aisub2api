@@ -1,13 +1,11 @@
 # Reviewed Upstream Baseline
 
 - Codex repository: `https://github.com/openai/codex.git`
-- Reviewed commit: `af624ee136ac4320981eed98df146bd1242ed202` (`Extract plugin materialization into a dedicated crate (#67286)`)
-- Reviewed at: `2026-12-12` (`Asia/Shanghai`)
-- Previous reviewed commit: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008`
-- Analyzed range: `b9559ff737000a4fcf7a0e12c3353cca1ea4d008..af624ee136ac4320981eed98df146bd1242ed202` (1,212 commits, 4,517 changed files screened by contract relevance)
-- Reviewed for aisub2api: `v6.0.16`, commit `4d35a5c101544195cdd50809bb6f30a7972978e2` plus the working tree alignment.
-- Compared `rust-v0.177.1` (`68bee04c62`), `rust-v0.177.2` (`50f488a05b`) and main for model discovery, reasoning, Responses headers, installation identity, streaming, HTTP errors and WebSocket recovery.
-- Review report: [2026-12-12 Codex upstream alignment](../../../../docs/reviews/2026-12-12-codex-upstream-alignment.md). Previous review: [2026-11-19](../../../../docs/reviews/2026-11-19-codex-upstream-alignment.md).
+- Reviewed commit: `8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e` (official `openai/codex` main, read remotely).
+- Reviewed at: `2026-12-19` (`Asia/Shanghai`). Previous reviewed commit: `af624ee136ac4320981eed98df146bd1242ed202`.
+- Screened 430 commits between those revisions for ordinary clients of the proxy. Compared the bundled catalog at both ends and at `rust-v0.179.0`; all 15 model records matched.
+- Applied to aisub2api `v6.0.17` (`983b696`) plus the working-tree changes. The local Codex checkout was not updated in this review; its last sync is recorded separately below.
+- Previous review: [2026-12-12 Codex upstream alignment](../../../../docs/reviews/2026-12-12-codex-upstream-alignment.md).
 
 ## Checkout Synchronization
 
@@ -25,6 +23,14 @@
 - `/v1/models` exposes aisub2api capabilities. All eleven built-in ChatGPT models prefer the catalog maximum and default to 872K offline. GPT-6.3 Astra uses Full in Auto. The v4 cache migration drops its old v3 window entry. Explicit settings take precedence.
 - Native Responses retains upstream HTTP error codes and request IDs and forwards terminal SSE `error` and `response.failed` events. Scoped and gateway spend limits are terminal HTTP 429 errors.
 - Auto WebSocket fallback cools down for five minutes or longer server retry advice. Upgrade rejection with HTTP 426 lasts until provider reload.
+
+## Implemented Alignment (2026-12-19)
+
+- Chat now distinguishes refusal, truncated output and client-executed tools. Terminal text snapshots supply missing content, not duplicate deltas; upstream web searches do not require a local function result. Buffered Chat projects available URL citations; native Responses stays passthrough. See [Sub2API #9410](https://github.com/Wei-Shaw/sub2api/issues/9410) (the reverse direction) and [CLIProxyAPI #8066](https://github.com/router-for-me/CLIProxyAPI/issues/8066).
+- Both OpenAI endpoints preserve scoped spend-limit codes. Chat distinguishes 403 or statusless stronger-sign-in failures from retryable upstream 503 errors, including midstream machine codes ([Codex #67964](https://github.com/openai/codex/pull/67964)). No retry budget was raised.
+- OpenAI-family upstreams keep mid-conversation instructions in position. Messages-only upstreams retain their existing top-level system representation. Only native ChatGPT fills an absent cache key from an explicit client session header. The derived key is scoped to the local process, provider and caller credential; send an explicit key for continuity across restarts. No session can be resumed with the cache key. Related: [CLIProxyAPI #9081](https://github.com/router-for-me/CLIProxyAPI/issues/9081) and [Sub2API #9401](https://github.com/Wei-Shaw/sub2api/issues/9401).
+- Following [Codex #68027](https://github.com/openai/codex/pull/68027), a successfully delivered HTTP/1.1 chunked Responses completion closes the application stream before bounded transport cleanup. A loopback test holds the final HTTP chunk until application EOF, then serves another request on the same TCP socket.
+- Local evidence: 29 pre-change loopback requests and 22 post-change HTTP checks with isolated synthetic credentials. A separate old/new binary comparison delayed the final HTTP chunk by 50 ms: five sequential native Responses requests used five TCP connections before and one after. Two alternating session headers produced two stable derived keys in the new process. Workspace: 757 tests passed, one existing test ignored; formatting and strict Clippy passed. No production usage, cache-hit rate, latency or billing claim. Per-model ETag refresh, optional media bridges and private client metadata injection were not adopted; no model fallback or public endpoint was added.
 
 ## Implemented Alignment (2026-12-12)
 

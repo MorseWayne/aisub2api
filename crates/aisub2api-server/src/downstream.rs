@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aisub2api_core::{ErrorResponse, SseEvent};
@@ -10,6 +10,13 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+mod chat_tools;
+use chat_tools::ChatTools;
+mod chat_text;
+use chat_text::ChatText;
+#[cfg(test)]
+mod chat_contract_tests;
 
 #[derive(Debug, Clone)]
 pub(crate) enum DownstreamProtocol {
@@ -71,8 +78,18 @@ impl DownstreamProtocol {
                 Json(response_data).into_response()
             }
             Self::ChatCompletions(options) => {
-                if let Some(response) = native_chat_completion_response(&events, options) {
-                    return Json(response).into_response();
+                match native_chat_completion_response(&events, options) {
+                    Ok(Some(response)) => return Json(response).into_response(),
+                    Err(message) => {
+                        return openai_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            message,
+                            "server_error",
+                            Some("upstream_stream_error"),
+                            None,
+                        );
+                    }
+                    Ok(None) => {}
                 }
                 let normalized = into_normalized_events(events);
                 let Some(message) = crate::non_stream::response_from_events(&normalized) else {
@@ -122,6 +139,16 @@ impl StreamEncoder {
         message: impl Into<String>,
     ) -> Vec<Vec<u8>> {
         let message = message.into();
+        if let Self::Chat(encoder) = self
+            && error.upstream_metadata().is_some()
+        {
+            let failure = OpenAiFailure::from_provider(error, true);
+            return encoder.encode_error_fields(
+                failure.message,
+                failure.kind,
+                failure.code.unwrap_or("upstream_stream_error"),
+            );
+        }
         if !matches!(self, Self::Anthropic) {
             return self.encode_error(message);
         }
@@ -263,193 +290,32 @@ pub(crate) fn provider_error_response(
     }
 
     let metadata = error.upstream_metadata();
-    let native_metadata = metadata.filter(|_| matches!(protocol, DownstreamProtocol::Responses(_)));
-    let native_code = native_metadata.and_then(|metadata| metadata.code.as_deref());
-    let gateway_limit = native_metadata.filter(|metadata| {
-        metadata.status == 429
-            && metadata.error_type.as_deref() == Some("usage_limit_reached")
-            && native_code == Some("spend_limit_reached")
-    });
-    let spend_limit = gateway_limit.is_some()
-        || (native_metadata.is_some_and(|metadata| metadata.status == 429)
-            && native_code.is_some_and(aisub2api_providers::http::is_spend_limit_code));
-    let (status, response_error, retry_after, should_retry) =
-        match error.without_upstream_metadata() {
-            ProviderError::Authentication(message) => (
-                StatusCode::UNAUTHORIZED,
-                ErrorResponse::authentication(message),
-                None,
-                false,
-            ),
-            ProviderError::RateLimited { retry_after } => (
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorResponse::rate_limit("rate limited by upstream"),
-                *retry_after,
-                true,
-            ),
-            ProviderError::InvalidRequest(message) => (
-                StatusCode::BAD_REQUEST,
-                ErrorResponse::invalid_request(message),
-                None,
-                false,
-            ),
-            ProviderError::RequestTooLarge(message) => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                ErrorResponse::invalid_request(message),
-                None,
-                false,
-            ),
-            ProviderError::ResponseTooLarge(message) => (
-                StatusCode::BAD_GATEWAY,
-                ErrorResponse::api_error(message),
-                None,
-                false,
-            ),
-            ProviderError::Overloaded {
-                message,
-                retry_after,
-            } => (
-                overloaded_status(),
-                overloaded_error(message),
-                *retry_after,
-                true,
-            ),
-            ProviderError::PolicyCapacityUnavailable {
-                message,
-                retry_after,
-            } => (
-                overloaded_status(),
-                overloaded_error(message),
-                *retry_after,
-                true,
-            ),
-            ProviderError::ModelNotFound(message) => (
-                StatusCode::NOT_FOUND,
-                ErrorResponse::not_found(message),
-                None,
-                false,
-            ),
-            ProviderError::Timeout => (
-                StatusCode::GATEWAY_TIMEOUT,
-                ErrorResponse::timeout("upstream request timed out"),
-                None,
-                true,
-            ),
-            ProviderError::UpstreamError { status, body } => {
-                let message = metadata
-                    .and_then(|metadata| metadata.message.clone())
-                    .unwrap_or_else(|| extract_upstream_error_message(body));
-                match *status {
-                    400 => (
-                        StatusCode::BAD_REQUEST,
-                        ErrorResponse::invalid_request(&message),
-                        None,
-                        false,
-                    ),
-                    403 => (
-                        StatusCode::FORBIDDEN,
-                        ErrorResponse::permission(&message),
-                        None,
-                        false,
-                    ),
-                    422 => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        ErrorResponse::invalid_request(&message),
-                        None,
-                        false,
-                    ),
-                    413 => (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        ErrorResponse::invalid_request(&message),
-                        None,
-                        false,
-                    ),
-                    status if is_retryable_upstream_error_status(status) => {
-                        (overloaded_status(), overloaded_error(&message), None, true)
-                    }
-                    _ => (
-                        StatusCode::BAD_GATEWAY,
-                        ErrorResponse::api_error(&message),
-                        None,
-                        false,
-                    ),
-                }
-            }
-            ProviderError::FlexUnavailable(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorResponse::api_error(message),
-                None,
-                false,
-            ),
-            ProviderError::ServiceUnavailable(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorResponse::api_error(message),
-                None,
-                true,
-            ),
-            ProviderError::Network(message) => (
-                StatusCode::BAD_GATEWAY,
-                ErrorResponse::api_error(&format!("network error: {message}")),
-                None,
-                true,
-            ),
-            ProviderError::WithUpstreamMetadata { .. } => unreachable!(),
-        };
-
-    let mut response = if spend_limit {
-        openai_error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            gateway_limit
-                .and_then(|meta| meta.message.as_deref())
-                .unwrap_or(&response_error.error.message),
-            if gateway_limit.is_some() {
-                "usage_limit_reached"
-            } else {
-                "rate_limit_error"
-            },
-            native_code,
-            None,
-        )
-    } else if let Some(code) = native_code {
-        let status = if code == "context_length_exceeded"
-            && native_metadata.is_some_and(|metadata| metadata.status == 400)
-        {
-            StatusCode::BAD_REQUEST
-        } else {
-            status
-        };
-        let (error_type, _) = openai_error_mapping(&response_error.error.error_type);
-        openai_error_response(
-            status,
-            &response_error.error.message,
-            error_type,
-            Some(code),
-            None,
-        )
-    } else {
-        protocol_error_response(protocol, status, &response_error)
-    };
-    if should_retry && !spend_limit {
-        response
-            .headers_mut()
-            .insert("x-should-retry", HeaderValue::from_static("true"));
-    } else if spend_limit
-        || matches!(
-            error.without_upstream_metadata(),
-            ProviderError::FlexUnavailable(_) | ProviderError::UpstreamError { status: 403, .. }
-        )
-    {
-        response
-            .headers_mut()
-            .insert("x-should-retry", HeaderValue::from_static("false"));
+    let failure = OpenAiFailure::from_provider(
+        error,
+        matches!(protocol, DownstreamProtocol::ChatCompletions(_)),
+    );
+    let mut response = openai_error_response(
+        failure.status,
+        &failure.message,
+        failure.kind,
+        failure.code,
+        None,
+    );
+    if let Some(retry) = failure.should_retry {
+        response.headers_mut().insert(
+            "x-should-retry",
+            HeaderValue::from_static(if retry { "true" } else { "false" }),
+        );
     }
-    if let Some(seconds) = retry_after
+    if let Some(seconds) = failure.retry_after
         && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
     {
         response.headers_mut().insert("retry-after", value);
     }
     attach_upstream_error_headers(&mut response, metadata);
-    if let Some(metadata) = gateway_limit {
+    if let Some(metadata) = metadata
+        .filter(|m| is_gateway_spend(m) && matches!(protocol, DownstreamProtocol::Responses(_)))
+    {
         for header in &metadata.headers {
             if header.name.starts_with("x-codex-")
                 && let Ok(name) = HeaderName::from_bytes(header.name.as_bytes())
@@ -459,12 +325,213 @@ pub(crate) fn provider_error_response(
             }
         }
     }
-    if let Some(request_id) = native_metadata.and_then(|metadata| metadata.request_id.as_deref())
+    if let Some(request_id) = metadata.and_then(|metadata| metadata.request_id.as_deref())
         && let Ok(value) = HeaderValue::from_str(request_id)
     {
         response.headers_mut().insert("x-request-id", value);
     }
     response
+}
+
+fn is_gateway_spend(meta: &UpstreamErrorMetadata) -> bool {
+    matches!(meta.status, 200 | 429)
+        && meta.error_type.as_deref() == Some("usage_limit_reached")
+        && meta.code.as_deref() == Some("spend_limit_reached")
+}
+
+struct OpenAiFailure<'a> {
+    status: StatusCode,
+    kind: &'a str,
+    code: Option<&'a str>,
+    message: String,
+    retry_after: Option<u64>,
+    should_retry: Option<bool>,
+}
+
+impl<'a> OpenAiFailure<'a> {
+    fn from_provider(error: &'a ProviderError, preserve_http_status: bool) -> Self {
+        let metadata = error.upstream_metadata();
+        let wire_code = metadata.and_then(|m| m.code.as_deref());
+        let (status, response_error, retry_after, should_retry) =
+            match error.without_upstream_metadata() {
+                ProviderError::Authentication(message) => (
+                    StatusCode::UNAUTHORIZED,
+                    ErrorResponse::authentication(message),
+                    None,
+                    false,
+                ),
+                ProviderError::RateLimited { retry_after } => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ErrorResponse::rate_limit("rate limited by upstream"),
+                    *retry_after,
+                    true,
+                ),
+                ProviderError::InvalidRequest(message) => (
+                    StatusCode::BAD_REQUEST,
+                    ErrorResponse::invalid_request(message),
+                    None,
+                    false,
+                ),
+                ProviderError::RequestTooLarge(message) => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    ErrorResponse::invalid_request(message),
+                    None,
+                    false,
+                ),
+                ProviderError::ResponseTooLarge(message) => (
+                    StatusCode::BAD_GATEWAY,
+                    ErrorResponse::api_error(message),
+                    None,
+                    false,
+                ),
+                ProviderError::Overloaded {
+                    message,
+                    retry_after,
+                } => (
+                    overloaded_status(),
+                    overloaded_error(message),
+                    *retry_after,
+                    true,
+                ),
+                ProviderError::PolicyCapacityUnavailable {
+                    message,
+                    retry_after,
+                } => (
+                    overloaded_status(),
+                    overloaded_error(message),
+                    *retry_after,
+                    true,
+                ),
+                ProviderError::ModelNotFound(message) => (
+                    StatusCode::NOT_FOUND,
+                    ErrorResponse::not_found(message),
+                    None,
+                    false,
+                ),
+                ProviderError::Timeout => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    ErrorResponse::timeout("upstream request timed out"),
+                    None,
+                    true,
+                ),
+                ProviderError::UpstreamError { status, body } => {
+                    let message = metadata
+                        .and_then(|metadata| metadata.message.clone())
+                        .unwrap_or_else(|| extract_upstream_error_message(body));
+                    match *status {
+                        400 => (
+                            StatusCode::BAD_REQUEST,
+                            ErrorResponse::invalid_request(&message),
+                            None,
+                            false,
+                        ),
+                        403 => (
+                            StatusCode::FORBIDDEN,
+                            ErrorResponse::permission(&message),
+                            None,
+                            false,
+                        ),
+                        422 => (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            ErrorResponse::invalid_request(&message),
+                            None,
+                            false,
+                        ),
+                        413 => (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            ErrorResponse::invalid_request(&message),
+                            None,
+                            false,
+                        ),
+                        status if is_retryable_upstream_error_status(status) => {
+                            (overloaded_status(), overloaded_error(&message), None, true)
+                        }
+                        _ => (
+                            StatusCode::BAD_GATEWAY,
+                            ErrorResponse::api_error(&message),
+                            None,
+                            false,
+                        ),
+                    }
+                }
+                ProviderError::FlexUnavailable(message) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorResponse::api_error(message),
+                    None,
+                    false,
+                ),
+                ProviderError::ServiceUnavailable(message) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorResponse::api_error(message),
+                    None,
+                    true,
+                ),
+                ProviderError::Network(message) => (
+                    StatusCode::BAD_GATEWAY,
+                    ErrorResponse::api_error(&format!("network error: {message}")),
+                    None,
+                    true,
+                ),
+                ProviderError::WithUpstreamMetadata { .. } => unreachable!(),
+            };
+
+        let wire_status = metadata
+            .and_then(|m| StatusCode::from_u16(m.status).ok())
+            .filter(|s| s.is_client_error() || s.is_server_error());
+        let gateway_spend = metadata.is_some_and(is_gateway_spend);
+        let spend = gateway_spend
+            || (wire_status.is_none_or(|s| s == StatusCode::TOO_MANY_REQUESTS)
+                && wire_code.is_some_and(aisub2api_providers::http::is_spend_limit_code));
+        let terminal_quota = wire_status == Some(StatusCode::TOO_MANY_REQUESTS)
+            && matches!(
+                error.without_upstream_metadata(),
+                ProviderError::InvalidRequest(_)
+            );
+        let keep_status = preserve_http_status
+            || (wire_code == Some("context_length_exceeded")
+                && wire_status == Some(StatusCode::BAD_REQUEST));
+        let effective_status = if spend {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if keep_status {
+            wire_status.unwrap_or(status)
+        } else {
+            status
+        };
+        let (mut kind, default_code) = openai_error_mapping(&response_error.error.error_type);
+        if gateway_spend {
+            kind = "usage_limit_reached";
+        } else if spend || (preserve_http_status && terminal_quota) {
+            kind = "rate_limit_error";
+        }
+        let forbid_retry = spend
+            || terminal_quota
+            || matches!(
+                error.without_upstream_metadata(),
+                ProviderError::FlexUnavailable(_)
+                    | ProviderError::UpstreamError { status: 403, .. }
+            )
+            || metadata.is_some_and(|m| {
+                m.headers
+                    .iter()
+                    .any(|h| h.name == "x-should-retry" && h.value.eq_ignore_ascii_case("false"))
+            });
+        let message = metadata
+            .filter(|_| gateway_spend)
+            .and_then(|m| m.message.clone())
+            .unwrap_or(response_error.error.message);
+        Self {
+            status: effective_status,
+            kind,
+            code: wire_code.or(default_code),
+            message,
+            retry_after,
+            should_retry: if forbid_retry {
+                Some(false)
+            } else {
+                should_retry.then_some(true)
+            },
+        }
+    }
 }
 
 trait JsonStatusResponse {
@@ -663,9 +730,10 @@ fn stop_reason(message: &Value) -> &str {
     message["stop_reason"].as_str().unwrap_or("end_turn")
 }
 
-fn chat_finish_reason(reason: &str) -> &str {
+fn chat_finish_reason(reason: &str, has_client_calls: bool) -> &str {
     match reason {
-        "tool_use" => "tool_calls",
+        "tool_use" if has_client_calls => "tool_calls",
+        "tool_use" => "stop",
         "max_tokens" => "length",
         "refusal" => "content_filter",
         "end_turn" | "stop_sequence" => "stop",
@@ -698,16 +766,21 @@ fn reconstructed_responses_output_from_normalized(normalized: &[SseEvent]) -> Op
 fn native_chat_completion_response(
     events: &[ProviderEvent],
     options: &ChatCompletionsOptions,
-) -> Option<Value> {
-    let response = events.iter().rev().find_map(|event| {
+) -> Result<Option<Value>, &'static str> {
+    let Some((terminal_kind, response)) = events.iter().rev().find_map(|event| {
         let NativeProviderEvent::OpenAiResponses(event) = event.native_event()?;
+        let kind = event.data["type"].as_str()?;
         matches!(
-            event.data["type"].as_str(),
-            Some("response.completed" | "response.incomplete" | "response.failed")
+            kind,
+            "response.completed" | "response.incomplete" | "response.failed"
         )
-        .then(|| event.data.get("response"))
-        .flatten()
-    })?;
+        .then_some((kind, &event.data["response"]))
+    }) else {
+        return Ok(None);
+    };
+    if terminal_kind == "response.failed" || response["status"] == "failed" {
+        return Err("upstream response failed");
+    }
     let reconstructed_output = response_output_missing_or_empty(response)
         .then(|| reconstructed_responses_output(events))
         .flatten();
@@ -715,85 +788,51 @@ fn native_chat_completion_response(
         .as_array()
         .filter(|output| !output.is_empty())
         .or(reconstructed_output.as_ref());
-    let mut text = String::new();
+    let mut parts = ChatText::default();
+    let mut tools = ChatTools::default();
+    for event in events.iter().filter_map(ProviderEvent::native_event) {
+        let NativeProviderEvent::OpenAiResponses(event) = event;
+        parts.observe(&event.data, |_, _| {});
+        tools.observe(&event.data, |_| {})?;
+    }
+    let (text, refusal, annotations) = parts.into_message();
     let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
+    let tool_calls = tools.into_calls();
     for item in output.into_iter().flatten() {
-        match item["type"].as_str() {
-            Some("message") => {
-                for part in item["content"].as_array().into_iter().flatten() {
-                    match part["type"].as_str() {
-                        Some("output_text") => {
-                            text.push_str(part["text"].as_str().unwrap_or_default())
-                        }
-                        Some("refusal") => {
-                            text.push_str(part["refusal"].as_str().unwrap_or_default())
-                        }
-                        _ => {}
-                    }
-                }
+        if item["type"] == "reasoning" {
+            for part in item["summary"].as_array().into_iter().flatten() {
+                reasoning.push_str(part["text"].as_str().unwrap_or_default());
             }
-            Some("reasoning") => {
-                for part in item["summary"].as_array().into_iter().flatten() {
-                    reasoning.push_str(part["text"].as_str().unwrap_or_default());
-                }
-                for part in item["content"].as_array().into_iter().flatten() {
-                    reasoning.push_str(part["text"].as_str().unwrap_or_default());
-                }
+            for part in item["content"].as_array().into_iter().flatten() {
+                reasoning.push_str(part["text"].as_str().unwrap_or_default());
             }
-            Some("function_call" | "custom_tool_call") => {
-                tool_calls.push(json!({
-                    "id": item["call_id"].as_str().or_else(|| item["id"].as_str()).unwrap_or_default(),
-                    "type": "function",
-                    "function": {
-                        "name": item["name"].as_str().unwrap_or_default(),
-                        "arguments": item["arguments"].as_str()
-                            .or_else(|| item["input"].as_str())
-                            .unwrap_or("{}"),
-                    }
-                }));
-            }
-            Some("web_search_call") => {
-                tool_calls.push(json!({
-                    "id": item["id"].as_str().unwrap_or_default(),
-                    "type": "function",
-                    "function": {
-                        "name": "web_search",
-                        "arguments": json!({
-                            "query": item["action"]["query"].as_str()
-                                .or_else(|| item["query"].as_str())
-                                .unwrap_or_default()
-                        }).to_string(),
-                    }
-                }));
-            }
-            _ => {}
         }
     }
     let mut assistant = json!({
         "role": "assistant",
-        "content": if text.is_empty() && !tool_calls.is_empty() {
+        "content": if text.is_empty() && (!tool_calls.is_empty() || !refusal.is_empty()) {
             Value::Null
         } else {
             Value::String(text)
         },
     });
+    if !annotations.is_empty() {
+        assistant["annotations"] = Value::Array(annotations);
+    }
+    if !refusal.is_empty() {
+        assistant["refusal"] = Value::String(refusal);
+    }
     if !reasoning.is_empty() {
         assistant["reasoning_content"] = Value::String(reasoning);
     }
     if !tool_calls.is_empty() {
         assistant["tool_calls"] = Value::Array(tool_calls);
     }
-    let finish_reason = if !assistant["tool_calls"].is_null() {
-        "tool_calls"
-    } else if response["status"].as_str() == Some("incomplete") {
-        "length"
-    } else {
-        "stop"
-    };
+    let finish_reason =
+        native_chat_finish_reason(terminal_kind, response, !assistant["tool_calls"].is_null());
     let mut usage = Usage::default();
     usage.merge(&response["usage"]);
-    Some(json!({
+    Ok(Some(json!({
         "id": format!("chatcmpl-{}", compact_uuid()),
         "object": "chat.completion",
         "created": unix_timestamp(),
@@ -806,7 +845,20 @@ fn native_chat_completion_response(
         }],
         "usage": usage.chat_json(),
         "system_fingerprint": null,
-    }))
+    })))
+}
+
+fn native_chat_finish_reason(kind: &str, response: &Value, client_tool: bool) -> &'static str {
+    match response
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str)
+    {
+        Some("content_filter" | "content_policy_violation") => "content_filter",
+        Some("max_tokens" | "max_output_tokens") => "length",
+        _ if kind == "response.incomplete" || response["status"] == "incomplete" => "length",
+        _ if client_tool => "tool_calls",
+        _ => "stop",
+    }
 }
 
 fn chat_completion_response(options: &ChatCompletionsOptions, message: &Value) -> Value {
@@ -818,7 +870,7 @@ fn chat_completion_response(options: &ChatCompletionsOptions, message: &Value) -
         match block["type"].as_str() {
             Some("text") => text.push_str(block["text"].as_str().unwrap_or_default()),
             Some("thinking") => reasoning.push_str(block["thinking"].as_str().unwrap_or_default()),
-            Some("tool_use") | Some("server_tool_use") => {
+            Some("tool_use") => {
                 tool_calls.push(json!({
                     "id": block["id"].as_str().unwrap_or_default(),
                     "type": "function",
@@ -857,7 +909,7 @@ fn chat_completion_response(options: &ChatCompletionsOptions, message: &Value) -
             "index": 0,
             "message": assistant,
             "logprobs": null,
-            "finish_reason": chat_finish_reason(stop_reason(message)),
+            "finish_reason": chat_finish_reason(stop_reason(message),assistant["tool_calls"].is_array()),
         }],
         "usage": usage_from_message(message).chat_json(),
         "system_fingerprint": null,
@@ -876,20 +928,6 @@ fn compact_uuid() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-fn native_chat_tool_identity(item: &Value) -> Option<(&str, &str)> {
-    match item["type"].as_str()? {
-        "function_call" | "custom_tool_call" => Some((
-            item["call_id"]
-                .as_str()
-                .or_else(|| item["id"].as_str())
-                .unwrap_or_default(),
-            item["name"].as_str().unwrap_or_default(),
-        )),
-        "web_search_call" => Some((item["id"].as_str().unwrap_or_default(), "web_search")),
-        _ => None,
-    }
-}
-
 pub(crate) struct ChatStreamEncoder {
     options: ChatCompletionsOptions,
     id: String,
@@ -900,9 +938,8 @@ pub(crate) struct ChatStreamEncoder {
     finish_reason: String,
     usage: Usage,
     tool_indices: HashMap<u32, u32>,
-    native_tool_started: HashSet<u32>,
-    native_arguments: HashMap<u32, String>,
-    native_argument_emitted: HashMap<u32, usize>,
+    native_tools: ChatTools,
+    native_text: ChatText,
     next_tool_index: u32,
 }
 
@@ -918,9 +955,8 @@ impl ChatStreamEncoder {
             finish_reason: "stop".to_string(),
             usage: Usage::default(),
             tool_indices: HashMap::new(),
-            native_tool_started: HashSet::new(),
-            native_arguments: HashMap::new(),
-            native_argument_emitted: HashMap::new(),
+            native_tools: ChatTools::default(),
+            native_text: ChatText::default(),
             next_tool_index: 0,
         }
     }
@@ -946,7 +982,7 @@ impl ChatStreamEncoder {
             Some("content_block_start") => {
                 let mut frames = self.ensure_started();
                 let block = &event.data["content_block"];
-                if matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                if block["type"] == "tool_use" {
                     let block_index = event.data["index"].as_u64().unwrap_or(0) as u32;
                     let tool_index = self.tool_index(block_index);
                     let arguments = match block.get("input") {
@@ -983,7 +1019,9 @@ impl ChatStreamEncoder {
                     }
                     Some("input_json_delta") => {
                         let block_index = event.data["index"].as_u64().unwrap_or(0) as u32;
-                        let tool_index = self.tool_index(block_index);
+                        let Some(&tool_index) = self.tool_indices.get(&block_index) else {
+                            return frames;
+                        };
                         Some(self.chunk(
                             json!({
                                 "tool_calls": [{
@@ -1009,6 +1047,7 @@ impl ChatStreamEncoder {
                     event.data["delta"]["stop_reason"]
                         .as_str()
                         .unwrap_or("end_turn"),
+                    !self.tool_indices.is_empty() || self.native_tools.has_calls(),
                 )
                 .to_string();
                 let mut frames = self.ensure_started();
@@ -1033,20 +1072,34 @@ impl ChatStreamEncoder {
         if self.done {
             return Vec::new();
         }
+        let mut deltas = Vec::new();
+        self.native_text.observe(&event.data, |field, text| {
+            if !text.is_empty() {
+                deltas.push(json!({(field):text}));
+            }
+        });
+        if let Err(message) = self.native_tools.observe(&event.data, |call| {
+            deltas.push(json!({"tool_calls":[call]}))
+        }) {
+            return self.encode_error(message.to_owned());
+        }
+        let mut frames = if deltas.is_empty() {
+            Vec::new()
+        } else {
+            self.ensure_started()
+        };
+        frames.extend(deltas.into_iter().map(|delta| self.chunk(delta, None)));
+        frames.extend(self.encode_native_control(event));
+        frames
+    }
+
+    fn encode_native_control(&mut self, event: &SseEvent) -> Vec<Vec<u8>> {
         match event.data["type"].as_str().unwrap_or(event.event.as_str()) {
             "response.created" | "response.in_progress" => {
                 if let Some(response) = event.data.get("response") {
                     self.usage.merge(&response["usage"]);
                 }
                 self.ensure_started()
-            }
-            "response.output_text.delta" | "response.refusal.delta" => {
-                let mut frames = self.ensure_started();
-                frames.push(self.chunk(
-                    json!({"content": event.data["delta"].as_str().unwrap_or_default()}),
-                    None,
-                ));
-                frames
             }
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 let mut frames = self.ensure_started();
@@ -1058,112 +1111,26 @@ impl ChatStreamEncoder {
                 ));
                 frames
             }
-            "response.output_item.added" => {
-                let item = &event.data["item"];
-                let Some((id, name)) = native_chat_tool_identity(item) else {
-                    return self.ensure_started();
-                };
-                if id.is_empty() || name.is_empty() {
-                    return self.ensure_started();
-                }
-                self.finish_reason = "tool_calls".to_string();
-                let output_index = event.data["output_index"].as_u64().unwrap_or(0) as u32;
-                let tool_index = self.tool_index(output_index);
-                self.native_tool_started.insert(output_index);
-                let mut frames = self.ensure_started();
-                frames.push(self.chunk(
-                    json!({
-                        "tool_calls": [{
-                            "index": tool_index,
-                            "id": id,
-                            "type": "function",
-                            "function": {"name": name, "arguments": ""}
-                        }]
-                    }),
-                    None,
-                ));
-                frames
-            }
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                let output_index = event.data["output_index"].as_u64().unwrap_or(0) as u32;
-                let delta = event.data["delta"].as_str().unwrap_or_default();
-                self.native_arguments
-                    .entry(output_index)
-                    .or_default()
-                    .push_str(delta);
-                self.emit_native_tool_argument_remainder(output_index, "")
-            }
-            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
-                let output_index = event.data["output_index"].as_u64().unwrap_or(0) as u32;
-                let complete = event.data["arguments"]
-                    .as_str()
-                    .or_else(|| event.data["input"].as_str())
-                    .unwrap_or_default();
-                self.emit_native_tool_argument_remainder(output_index, complete)
-            }
-            "response.output_item.done" => {
-                let item = &event.data["item"];
-                let output_index = event.data["output_index"].as_u64().unwrap_or(0) as u32;
-                if matches!(
-                    item["type"].as_str(),
-                    Some("function_call" | "custom_tool_call")
-                ) {
-                    let mut frames = Vec::new();
-                    if !self.native_tool_started.contains(&output_index)
-                        && let Some((id, name)) = native_chat_tool_identity(item)
-                        && !id.is_empty()
-                        && !name.is_empty()
-                    {
-                        self.finish_reason = "tool_calls".to_string();
-                        let tool_index = self.tool_index(output_index);
-                        self.native_tool_started.insert(output_index);
-                        frames.extend(self.ensure_started());
-                        frames.push(self.chunk(
-                            json!({
-                                "tool_calls": [{
-                                    "index": tool_index,
-                                    "id": id,
-                                    "type": "function",
-                                    "function": {"name": name, "arguments": ""}
-                                }]
-                            }),
-                            None,
-                        ));
-                    }
-                    let complete = item["arguments"]
-                        .as_str()
-                        .or_else(|| item["input"].as_str())
-                        .unwrap_or_default();
-                    frames.extend(self.emit_native_tool_argument_remainder(output_index, complete));
-                    return frames;
-                }
-                if item["type"].as_str() != Some("web_search_call") {
-                    return Vec::new();
-                }
-                let arguments = json!({
-                    "query": item["action"]["query"]
-                        .as_str()
-                        .or_else(|| item["query"].as_str())
-                        .unwrap_or_default()
-                })
-                .to_string();
-                self.emit_native_tool_argument_remainder(output_index, &arguments)
-            }
-            "response.completed" | "response.incomplete" | "response.failed" => {
+            "response.completed" | "response.incomplete" => {
                 let response = &event.data["response"];
                 self.usage.merge(&response["usage"]);
-                if event.data["type"].as_str() == Some("response.incomplete")
-                    || response["status"].as_str() == Some("incomplete")
-                {
-                    self.finish_reason = "length".to_string();
-                }
+                self.finish_reason = native_chat_finish_reason(
+                    event.data["type"].as_str().unwrap_or_default(),
+                    response,
+                    self.native_tools.has_calls(),
+                )
+                .into();
                 self.finish()
             }
-            "error" => self.encode_error(
-                event.data["message"]
-                    .as_str()
+            "response.failed" | "error" => self.encode_error(
+                event
+                    .data
+                    .pointer("/response/error/message")
+                    .or_else(|| event.data.pointer("/error/message"))
+                    .or_else(|| event.data.get("message"))
+                    .and_then(Value::as_str)
                     .unwrap_or("upstream stream error")
-                    .to_string(),
+                    .to_owned(),
             ),
             _ => Vec::new(),
         }
@@ -1175,54 +1142,6 @@ impl ChatStreamEncoder {
         }
         self.started = true;
         vec![self.chunk(json!({"role": "assistant", "content": ""}), None)]
-    }
-
-    fn emit_native_tool_argument_remainder(
-        &mut self,
-        output_index: u32,
-        complete: &str,
-    ) -> Vec<Vec<u8>> {
-        if !complete.is_empty() {
-            let buffered = self.native_arguments.entry(output_index).or_default();
-            if buffered != complete {
-                let preserves_prefix = complete.starts_with(buffered.as_str());
-                *buffered = complete.to_string();
-                if !preserves_prefix {
-                    self.native_argument_emitted.insert(output_index, 0);
-                }
-            }
-        }
-        if !self.native_tool_started.contains(&output_index) {
-            return Vec::new();
-        }
-        let buffered = self
-            .native_arguments
-            .get(&output_index)
-            .cloned()
-            .unwrap_or_default();
-        let emitted = self
-            .native_argument_emitted
-            .get(&output_index)
-            .copied()
-            .unwrap_or(0)
-            .min(buffered.len());
-        let remainder = &buffered[buffered.floor_char_boundary(emitted)..];
-        if remainder.is_empty() {
-            return Vec::new();
-        }
-        let remainder = remainder.to_string();
-        self.native_argument_emitted
-            .insert(output_index, buffered.len());
-        let tool_index = self.tool_index(output_index);
-        vec![self.chunk(
-            json!({
-                "tool_calls": [{
-                    "index": tool_index,
-                    "function": {"arguments": remainder}
-                }]
-            }),
-            None,
-        )]
     }
 
     fn tool_index(&mut self, block_index: u32) -> u32 {
@@ -1252,6 +1171,10 @@ impl ChatStreamEncoder {
     }
 
     fn encode_error(&mut self, message: String) -> Vec<Vec<u8>> {
+        self.encode_error_fields(message, "server_error", "upstream_stream_error")
+    }
+
+    fn encode_error_fields(&mut self, message: String, kind: &str, code: &str) -> Vec<Vec<u8>> {
         if self.done {
             return Vec::new();
         }
@@ -1260,9 +1183,9 @@ impl ChatStreamEncoder {
             data_frame(&json!({
                 "error": {
                     "message": message,
-                    "type": "server_error",
+                    "type": kind,
                     "param": null,
-                    "code": "upstream_stream_error",
+                    "code": code,
                 }
             })),
             b"data: [DONE]\n\n".to_vec(),
@@ -2655,6 +2578,7 @@ mod tests {
                 include_usage: false,
             },
         )
+        .unwrap()
         .unwrap();
 
         assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
@@ -2688,6 +2612,7 @@ mod tests {
                 include_usage: false,
             },
         )
+        .unwrap()
         .unwrap();
 
         assert_eq!(response["model"], "client-model");

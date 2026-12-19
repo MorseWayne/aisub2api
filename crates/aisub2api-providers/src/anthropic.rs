@@ -112,6 +112,7 @@ impl Provider for AnthropicProvider {
 
         // Serialize request and inject cache_control for prompt caching
         let mut request = request;
+        request.lift_instructions_for_messages_api();
         sanitize_anthropic_history(&mut request);
         normalize_for_anthropic_messages(&mut request);
         let mut body = serde_json::to_value(&request)

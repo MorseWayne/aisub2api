@@ -3805,6 +3805,23 @@ fn notify_stream_context_overflow(observer: Option<&ProviderRequestObserver>, ev
     }
 }
 
+/// A cache routing hint, never a conversation/continuation ID. The caller
+/// scope comes from server configuration, not arbitrary authentication headers.
+pub fn native_session_cache_key(provider: &str, caller_scope: &str, session: &str) -> String {
+    // The derived key is sent upstream. Salt the local credential namespace so
+    // it is not a reusable verifier for a weak local proxy password. Explicit
+    // client keys, unlike these best-effort hints, survive a proxy restart.
+    static PROCESS_NAMESPACE: OnceLock<[u8; 32]> = OnceLock::new();
+    let mut hash = Sha256::new();
+    hash.update(b"aisub2api/native-cache/v1");
+    hash.update(PROCESS_NAMESPACE.get_or_init(rand::random));
+    for field in [provider, caller_scope, session.trim()] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 fn native_context_conversation_id<'a>(body: &'a Value, headers: &'a HeaderMap) -> Option<&'a str> {
     [("thread-id", "thread_id"), ("session-id", "session_id")]
         .into_iter()

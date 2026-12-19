@@ -452,7 +452,18 @@ fn convert_chat_messages(
                     &format!("{path}.content"),
                 )?;
                 if !text.is_empty() {
-                    system_parts.push(text);
+                    if converted.is_empty() {
+                        system_parts.push(text);
+                    } else {
+                        converted.push(Message {
+                            role: if role == "developer" {
+                                Role::Developer
+                            } else {
+                                Role::System
+                            },
+                            content: MessageContent::Text(text),
+                        });
+                    }
                 }
             }
             "user" => converted.push(Message {
@@ -938,6 +949,25 @@ mod tests {
             protocol,
             DownstreamProtocol::ChatCompletions(ref options) if options.include_usage
         ));
+    }
+
+    #[test]
+    fn chat_instructions_retain_their_turn_until_a_messages_only_boundary() {
+        let (mut request, _) = convert_chat_request(json!({"model":"m","messages":[
+            {"role":"system","content":"base"},{"role":"user","content":"first"},
+            {"role":"developer","content":"later"},{"role":"user","content":"second"},
+            {"role":"system","content":"last"}
+        ]}))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&request.system).unwrap(), "base");
+        assert_eq!(request.messages[1].role, Role::Developer);
+        assert_eq!(request.messages[3].role, Role::System);
+        request.lift_instructions_for_messages_api();
+        assert_eq!(request.messages.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&request.system).unwrap(),
+            "base\n\nlater\n\nlast"
+        );
     }
 
     #[test]

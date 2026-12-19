@@ -280,6 +280,23 @@ async fn catalog_defaults_are_not_implicit_tiers_and_explicit_flex_is_preserved(
 }
 
 #[test]
+fn native_cache_key_is_stable_and_scoped_to_caller_and_provider() {
+    let key = native_session_cache_key("chatgpt", "local-credential", "session");
+    assert_eq!(
+        key,
+        native_session_cache_key("chatgpt", "local-credential", "session")
+    );
+    for other in [
+        native_session_cache_key("chatgpt", "other", "session"),
+        native_session_cache_key("other", "local-credential", "session"),
+        native_session_cache_key("chatgpt", "local-credential", "other"),
+    ] {
+        assert_ne!(key, other);
+    }
+    assert_eq!(key.len(), 64);
+}
+
+#[test]
 fn native_normalization_preserves_new_codex_items_and_numeric_reasoning() {
     let mut body = json!({
         "model":"gpt-6.1-sol", "reasoning":{"effort":4096},

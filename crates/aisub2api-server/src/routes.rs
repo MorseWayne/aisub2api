@@ -484,7 +484,7 @@ pub(crate) async fn execute_responses_request(
         .get("metadata")
         .and_then(|metadata| metadata.get("intent"))
         .and_then(Value::as_str);
-    let (provider_id, provider_type, upstream_model, alias_reasoning_effort) = {
+    let (provider_id, provider_type, upstream_model, alias_reasoning_effort, cache_key) = {
         let settings = state.settings.read().await;
         let resolved = settings.resolve_model_with_intent(&downstream_model, intent);
         let provider_id = resolved.provider_id.clone();
@@ -493,11 +493,24 @@ pub(crate) async fn execute_responses_request(
             .get(&provider_id)
             .map(|config| config.resolve_type(&provider_id))
             .unwrap_or_else(|| ProviderType::parse(&provider_id));
+        let cache_key =
+            if provider_type == ProviderType::ChatGPT && body.get("prompt_cache_key").is_none() {
+                client_session_id_from_headers(&headers).map(|session| {
+                    aisub2api_providers::chatgpt::native_session_cache_key(
+                        &provider_id,
+                        &settings.server.auth_token,
+                        &session,
+                    )
+                })
+            } else {
+                None
+            };
         (
             provider_id,
             provider_type,
             resolved.upstream_model.clone(),
             resolved.reasoning_effort,
+            cache_key,
         )
     };
 
@@ -527,6 +540,9 @@ pub(crate) async fn execute_responses_request(
 
     if let Some(object) = body.as_object_mut() {
         object.insert("model".to_string(), Value::String(upstream_model.clone()));
+        if let Some(key) = cache_key {
+            object.insert("prompt_cache_key".into(), Value::String(key));
+        }
         apply_responses_alias_reasoning_effort(object, alias_reasoning_effort);
     }
     let initiator = responses_request_initiator(&headers, &body);
