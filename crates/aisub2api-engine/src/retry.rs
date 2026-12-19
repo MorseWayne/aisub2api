@@ -185,8 +185,8 @@ impl UpstreamRetryBudget {
         if !self.blocked.load(Ordering::Acquire)
             && let Ok(id) = self
                 .attempts
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < self.policy.max_attempts()).then_some(n + 1)
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < self.policy.max_attempts()).then(|| n + 1)
                 })
         {
             return Ok(id + 1);

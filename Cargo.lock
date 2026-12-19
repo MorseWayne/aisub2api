@@ -84,7 +84,6 @@ version = "7.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -112,7 +111,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror 2.0.18",
  "uuid",
 ]
 
@@ -124,7 +122,6 @@ dependencies = [
  "aisub2api-core",
  "aisub2api-engine",
  "aisub2api-protocol",
- "anyhow",
  "async-trait",
  "base64",
  "chrono",
@@ -136,7 +133,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -167,7 +163,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tower",
