@@ -1,5 +1,29 @@
 # Changelog
 
+## v7.0.0 - 2026-12-19
+
+### Breaking changes
+
+- GitHub Copilot support has been removed. Before upgrading, remove Copilot provider sections and nested options, then point affected model aliases at a supported provider. The CLI, TUI and server reject retired identifiers, including `github-copilot`. Existing login files and historical metrics remain on disk.
+- Each inference request now runs independently. Identical concurrent requests can consume separate upstream quota. Configure the final upstream URL because generation requests no longer follow redirects.
+- `GET /v1/models` now lists client routes in `supported_endpoints` and exposes upstream catalog paths in `upstream_endpoints`. Custom OpenAI-compatible gateways use Chat upstream by default.
+- Unsupported explicit reasoning levels, incompatible tool constraints and content that cannot be translated are rejected before dispatch. Invalid or truncated output cannot complete as a successful tool call.
+
+### Added
+
+- Stateless JSON and SSE delivery for `/v1/responses` on OpenAI and ChatGPT. ChatGPT streams upstream and supports buffered clients. Responses include `x-aisub2api-output-limit: not-enforced` when the ChatGPT backend cannot honor the requested output budget.
+- Per-request attempt counts in observability and SQLite, plus a separate `limits.max_retained_state_bytes` budget for protocol state and pending output.
+
+### Changed
+
+- A shared inference engine binds the account, model, upstream endpoint and reasoning policy before sending. HTTP, SSE and WebSocket recovery share one submission budget and honor explicit no-retry advice.
+- Full histories are sent by default. Trusted WebSocket continuation requires an exact, representable history and successful delivery. Connection reuse remains independent of continuation.
+
+### Fixed
+
+- Preserve instructions, tool schemas, identities and arguments across Full and Lite requests. Reconcile final snapshots before reporting success and retain structured errors, late usage and ordered output.
+- Reject stale credential bindings and requests queued across configuration changes. Account for cancellation once and release session ownership even when a request ends before the first upstream frame.
+
 ## v6.0.17 - 2026-12-12
 
 ### Added
