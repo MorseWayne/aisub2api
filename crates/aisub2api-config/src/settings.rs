@@ -5,8 +5,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ConfigError;
 
-pub const REASONING_MARKER_MODE_EXTRA_KEY: &str = "__aisub2api_reasoning_marker_mode";
-
 /// Top-level configuration loaded from TOML.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -46,9 +44,6 @@ pub struct ProviderConfig {
     /// Known provider type. Inferred from the provider key if absent in old configs.
     #[serde(default)]
     pub provider_type: Option<ProviderType>,
-    /// Copilot-specific OAuth and optimization configuration.
-    #[serde(default)]
-    pub copilot: Option<CopilotProviderConfig>,
     /// ChatGPT-specific Codex request configuration.
     #[serde(default)]
     pub chatgpt: Option<ChatGptProviderConfig>,
@@ -127,35 +122,6 @@ impl ProviderConfig {
     }
 }
 
-/// Copilot provider configuration (OAuth + premium optimizations).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct CopilotProviderConfig {
-    /// OAuth application to use: "vscode" (default) or "opencode".
-    #[serde(default = "default_oauth_app")]
-    pub oauth_app: String,
-    /// Model used for warmup requests (no tools, no beta header).
-    #[serde(default = "default_small_model")]
-    pub small_model: String,
-    /// Maximum thinking tokens for requests.
-    #[serde(default = "default_max_thinking_tokens")]
-    pub max_thinking_tokens: u32,
-    /// Enable warmup detection (route tool-less requests to small model).
-    #[serde(default = "default_true")]
-    pub enable_warmup: bool,
-    /// Enable tool_result merging to reduce premium request count.
-    #[serde(default = "default_true")]
-    pub enable_tool_result_merge: bool,
-    /// Enable compact/auto-continue request detection.
-    #[serde(default = "default_true")]
-    pub enable_compact_detection: bool,
-    /// Enable subagent marker detection (x-initiator: agent).
-    #[serde(default = "default_true")]
-    pub enable_agent_marking: bool,
-    /// Enable /responses routing when Copilot reports model support.
-    #[serde(default = "default_true")]
-    pub enable_responses_api: bool,
-}
-
 pub const CHATGPT_CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const CHATGPT_CODEX_USER_AGENT: &str = "codex_cli_rs/1.0.0 (aisub2api)";
 pub const DEFAULT_CHATGPT_ORIGINATOR: &str = CHATGPT_CODEX_ORIGINATOR;
@@ -173,6 +139,9 @@ pub struct ChatGptProviderConfig {
     /// Transport used for ChatGPT Codex Responses streams.
     #[serde(default)]
     pub transport: ChatGptTransport,
+    /// Opt in only for a single trusted caller that controls session identifiers.
+    #[serde(default)]
+    pub trusted_session_continuation: bool,
     /// Total time allowed to send a WebSocket request and receive its first
     /// response event. None uses the provider's automatic startup budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +166,7 @@ impl Default for ChatGptProviderConfig {
             originator: default_empty(),
             user_agent: default_empty(),
             transport: ChatGptTransport::default(),
+            trusted_session_continuation: false,
             websocket_startup_timeout_seconds: None,
             responses_lite: ResponsesLiteMode::Auto,
             fast_mode: false,
@@ -244,15 +214,6 @@ pub enum ChatGptTransport {
     Auto,
 }
 
-fn default_oauth_app() -> String {
-    "vscode".to_string()
-}
-fn default_small_model() -> String {
-    "gpt-5-mini".to_string()
-}
-fn default_max_thinking_tokens() -> u32 {
-    16000
-}
 fn default_true() -> bool {
     true
 }
@@ -271,7 +232,6 @@ pub enum AuthMethod {
 pub enum ProviderType {
     OpenAI,
     Anthropic,
-    Copilot,
     ChatGPT,
     OpenRouter,
     Google,
@@ -288,7 +248,6 @@ impl std::str::FromStr for ProviderType {
         Ok(match s.to_lowercase().as_str() {
             "openai" => ProviderType::OpenAI,
             "anthropic" => ProviderType::Anthropic,
-            "copilot" | "github-copilot" => ProviderType::Copilot,
             "chatgpt" | "openai-chatgpt" => ProviderType::ChatGPT,
             "openrouter" => ProviderType::OpenRouter,
             "google" => ProviderType::Google,
@@ -298,7 +257,20 @@ impl std::str::FromStr for ProviderType {
     }
 }
 
+const RETIRED_PROVIDER_MESSAGE: &str = "GitHub Copilot is offline. Remove the retired provider and replace its model aliases before loading this configuration.";
+
 impl ProviderType {
+    /// Retired identifiers must never fall through to a custom API-key route.
+    pub fn check_supported(id: &str) -> Result<(), ConfigError> {
+        if matches!(
+            id.trim().to_ascii_lowercase().as_str(),
+            "copilot" | "github-copilot"
+        ) {
+            return Err(ConfigError::Validation(RETIRED_PROVIDER_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
     /// Parse from a string identifier (infallible alias for FromStr).
     pub fn parse(s: &str) -> Self {
         s.parse().unwrap()
@@ -309,7 +281,6 @@ impl ProviderType {
         match self {
             ProviderType::OpenAI => "openai",
             ProviderType::Anthropic => "anthropic",
-            ProviderType::Copilot => "copilot",
             ProviderType::ChatGPT => "chatgpt",
             ProviderType::OpenRouter => "openrouter",
             ProviderType::Google => "google",
@@ -323,7 +294,6 @@ impl ProviderType {
         match self {
             ProviderType::OpenAI => "OpenAI",
             ProviderType::Anthropic => "Anthropic",
-            ProviderType::Copilot => "GitHub Copilot",
             ProviderType::ChatGPT => "ChatGPT",
             ProviderType::OpenRouter => "OpenRouter",
             ProviderType::Google => "Google",
@@ -337,7 +307,6 @@ impl ProviderType {
         match self {
             ProviderType::OpenAI => "https://api.openai.com/v1",
             ProviderType::Anthropic => "https://api.anthropic.com",
-            ProviderType::Copilot => "https://api.githubcopilot.com",
             ProviderType::ChatGPT => "https://chatgpt.com/backend-api/codex",
             ProviderType::OpenRouter => "https://openrouter.ai/api/v1",
             ProviderType::Google => "https://generativelanguage.googleapis.com/v1beta",
@@ -349,7 +318,7 @@ impl ProviderType {
     /// How this provider authenticates.
     pub fn auth_method(&self) -> AuthMethod {
         match self {
-            ProviderType::Copilot | ProviderType::ChatGPT => AuthMethod::OAuth,
+            ProviderType::ChatGPT => AuthMethod::OAuth,
             _ => AuthMethod::ApiKey,
         }
     }
@@ -362,7 +331,6 @@ impl ProviderType {
     /// Default model name to use as fallback when switching providers.
     pub fn default_model_name(&self) -> &str {
         match self {
-            ProviderType::Copilot => "gpt-5",
             ProviderType::ChatGPT => "gpt-5.6-sol",
             _ => "",
         }
@@ -373,7 +341,6 @@ impl ProviderType {
         vec![
             ProviderType::OpenAI,
             ProviderType::Anthropic,
-            ProviderType::Copilot,
             ProviderType::ChatGPT,
             ProviderType::OpenRouter,
             ProviderType::Google,
@@ -429,26 +396,7 @@ impl ModelAliasConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningMarkerMode {
-    #[default]
-    Strict,
-    LegacyTags,
-    SanitizeOnly,
-    Disabled,
-}
-
-impl ReasoningMarkerMode {
-    pub fn as_config_value(self) -> &'static str {
-        match self {
-            ReasoningMarkerMode::Strict => "strict",
-            ReasoningMarkerMode::LegacyTags => "legacy_tags",
-            ReasoningMarkerMode::SanitizeOnly => "sanitize_only",
-            ReasoningMarkerMode::Disabled => "disabled",
-        }
-    }
-}
+pub use aisub2api_core::{REASONING_MARKER_MODE_EXTRA_KEY, ReasoningMarkerMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelReasoningEffort {
@@ -668,6 +616,9 @@ pub struct LimitsConfig {
     /// Maximum logical payload bytes retained while assembling one non-stream response.
     #[serde(default = "default_max_non_stream_response_bytes")]
     pub max_non_stream_response_bytes: u64,
+    /// Logical size of a response's retained protocol state, independent of buffered delivery.
+    #[serde(default = "default_max_retained_state_bytes")]
+    pub max_retained_state_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,6 +729,9 @@ fn default_model_cache_ttl_seconds() -> u64 {
 fn default_max_request_body_bytes() -> usize {
     16 * 1024 * 1024
 }
+fn default_max_retained_state_bytes() -> u64 {
+    32 * 1024 * 1024
+}
 fn default_max_non_stream_response_bytes() -> u64 {
     32 * 1024 * 1024
 }
@@ -841,6 +795,7 @@ impl Default for LimitsConfig {
             model_cache_ttl_seconds: default_model_cache_ttl_seconds(),
             max_request_body_bytes: default_max_request_body_bytes(),
             max_non_stream_response_bytes: default_max_non_stream_response_bytes(),
+            max_retained_state_bytes: default_max_retained_state_bytes(),
         }
     }
 }
@@ -944,11 +899,27 @@ impl Settings {
 
     /// Parse settings from a TOML string.
     pub fn from_toml(content: &str, path: &Path) -> Result<Self, ConfigError> {
-        let mut settings: Self = toml::from_str(content).map_err(|e| ConfigError::Parse {
+        let parse_error = |e: toml::de::Error| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
-        })?;
+        };
+        let raw: toml::Table = toml::from_str(content).map_err(parse_error)?;
+        // Older releases also wrote an adapter subtable under arbitrary IDs.
+        // Recognize it before serde discards unknown fields.
+        if raw
+            .get("providers")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|providers| {
+                providers
+                    .values()
+                    .any(|provider| provider.get("copilot").is_some())
+            })
+        {
+            return Err(ConfigError::Validation(RETIRED_PROVIDER_MESSAGE.into()));
+        }
+        let mut settings: Self = toml::Value::Table(raw).try_into().map_err(parse_error)?;
         settings.infer_provider_types();
+        settings.check_provider_routes()?;
         Ok(settings)
     }
 
@@ -1116,8 +1087,28 @@ impl Settings {
         Self::config_dir().map(|p| p.join("config.toml"))
     }
 
+    fn check_provider_routes(&self) -> Result<(), ConfigError> {
+        for (id, config) in &self.providers {
+            ProviderType::check_supported(id)?;
+            ProviderType::check_supported(config.resolve_type(id).as_str())?;
+        }
+        for alias in [
+            Some(&self.model.default),
+            self.model.reasoning.as_ref(),
+            self.model.opus.as_ref(),
+            self.model.sonnet.as_ref(),
+            self.model.haiku.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ProviderType::check_supported(Self::parse_provider_id(&alias.name))?;
+        }
+        Ok(())
+    }
     /// Validate the settings, returning errors for critical issues.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.check_provider_routes()?;
         if self.server.port == 0 {
             return Err(ConfigError::Validation(
                 "server.port must be non-zero".to_string(),
@@ -1146,6 +1137,11 @@ impl Settings {
         if self.limits.max_request_body_bytes == 0 {
             return Err(ConfigError::Validation(
                 "limits.max_request_body_bytes must be > 0".to_string(),
+            ));
+        }
+        if self.limits.max_retained_state_bytes == 0 {
+            return Err(ConfigError::Validation(
+                "limits.max_retained_state_bytes must be > 0".to_string(),
             ));
         }
         if self.limits.max_non_stream_response_bytes == 0 {
@@ -1288,8 +1284,8 @@ mod tests {
         };
 
         assert_eq!(
-            settings.resolve_model("copilot/claude-sonnet-4"),
-            "copilot/claude-sonnet-4"
+            settings.resolve_model("custom/claude-sonnet-4"),
+            "custom/claude-sonnet-4"
         );
         assert_eq!(
             settings.resolve_model("custom/claude-3-5-haiku-latest"),
@@ -1343,7 +1339,7 @@ mod tests {
             ..Default::default()
         };
 
-        let direct = settings.resolve_model_with_intent("copilot/gpt-5", None);
+        let direct = settings.resolve_model_with_intent("gateway/gpt-5", None);
         assert_eq!(direct.source, ModelResolutionSource::DirectProviderModel);
         assert_eq!(direct.reasoning_effort, None);
 
@@ -1551,6 +1547,7 @@ max_sse_frame_bytes = 1024
         for toml in [
             "[limits]\nmax_request_body_bytes = 0\n",
             "[limits]\nmax_non_stream_response_bytes = 0\n",
+            "[limits]\nmax_retained_state_bytes = 0\n",
             "[http]\nmax_response_body_bytes = 0\n",
             "[http]\nmax_sse_frame_bytes = 0\n",
         ] {
@@ -1829,8 +1826,6 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
     fn test_provider_type_parse() {
         assert_eq!(ProviderType::parse("openai"), ProviderType::OpenAI);
         assert_eq!(ProviderType::parse("anthropic"), ProviderType::Anthropic);
-        assert_eq!(ProviderType::parse("copilot"), ProviderType::Copilot);
-        assert_eq!(ProviderType::parse("github-copilot"), ProviderType::Copilot);
         assert_eq!(ProviderType::parse("chatgpt"), ProviderType::ChatGPT);
         assert_eq!(ProviderType::parse("openai-chatgpt"), ProviderType::ChatGPT);
         assert_eq!(ProviderType::parse("openrouter"), ProviderType::OpenRouter);
@@ -1849,7 +1844,6 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
     fn test_provider_type_as_str() {
         assert_eq!(ProviderType::OpenAI.as_str(), "openai");
         assert_eq!(ProviderType::Anthropic.as_str(), "anthropic");
-        assert_eq!(ProviderType::Copilot.as_str(), "copilot");
         assert_eq!(ProviderType::ChatGPT.as_str(), "chatgpt");
         assert_eq!(ProviderType::Custom("foo".into()).as_str(), "foo");
         assert_eq!(ProviderType::CustomAnthropic("bar".into()).as_str(), "bar");
@@ -1866,11 +1860,6 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
             ProviderType::Anthropic
                 .default_base_url()
                 .contains("anthropic.com")
-        );
-        assert!(
-            ProviderType::Copilot
-                .default_base_url()
-                .contains("githubcopilot.com")
         );
         assert!(
             ProviderType::ChatGPT
@@ -1892,10 +1881,8 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
     #[test]
     fn test_provider_type_auth_method() {
         assert_eq!(ProviderType::OpenAI.auth_method(), AuthMethod::ApiKey);
-        assert_eq!(ProviderType::Copilot.auth_method(), AuthMethod::OAuth);
         assert_eq!(ProviderType::ChatGPT.auth_method(), AuthMethod::OAuth);
         assert!(ProviderType::OpenAI.needs_api_key());
-        assert!(!ProviderType::Copilot.needs_api_key());
         assert!(!ProviderType::ChatGPT.needs_api_key());
     }
 
@@ -1904,7 +1891,6 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
         let cases = vec![
             ProviderType::OpenAI,
             ProviderType::Anthropic,
-            ProviderType::Copilot,
             ProviderType::ChatGPT,
             ProviderType::OpenRouter,
             ProviderType::Google,
@@ -1919,13 +1905,33 @@ reasoning_effort_levels = ["low", "high", "xhigh"]
     }
 
     #[test]
+    fn retired_ids_are_never_inferred_as_compatible_gateways() {
+        for input in [
+            "[providers.old.copilot]\noauth_app='vscode'",
+            "[providers.copilot]",
+            "[providers.legacy]\nprovider_type='github-copilot'",
+            "[model]\ndefault='copilot/m'",
+            "[providers.Copilot]\nprovider_type='openai'",
+        ] {
+            assert!(
+                Settings::from_toml(input, Path::new("test.toml"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("offline")
+            );
+        }
+        assert!(
+            ProviderType::known_types()
+                .iter()
+                .all(|t| ProviderType::check_supported(t.as_str()).is_ok())
+        );
+    }
+
+    #[test]
     fn test_infer_provider_types() {
         let toml = r#"
 [providers.openai]
 api_key = "sk-test"
-
-[providers.copilot]
-base_url = "https://api.githubcopilot.com"
 
 [providers.custom-thing]
 api_key = "custom-key"
@@ -1935,10 +1941,6 @@ base_url = "https://custom.example.com"
         assert_eq!(
             settings.providers.get("openai").unwrap().provider_type,
             Some(ProviderType::OpenAI)
-        );
-        assert_eq!(
-            settings.providers.get("copilot").unwrap().provider_type,
-            Some(ProviderType::Copilot)
         );
         assert!(matches!(
             settings.providers.get("custom-thing").unwrap().provider_type,
@@ -1962,6 +1964,6 @@ base_url = "https://custom.example.com"
     #[test]
     fn test_known_types_count() {
         let types = ProviderType::known_types();
-        assert_eq!(types.len(), 8);
+        assert_eq!(types.len(), 7);
     }
 }

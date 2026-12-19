@@ -27,7 +27,6 @@ fn test_settings(upstream_url: &str, auth_token: &str) -> Settings {
             base_url: upstream_url.to_string(),
             proxy: String::new(),
             provider_type: Some(ProviderType::OpenAI),
-            copilot: None,
             chatgpt: None,
             runtime: Default::default(),
             reasoning_markers: Default::default(),
@@ -114,6 +113,8 @@ async fn mock_chat_completions(Json(payload): Json<serde_json::Value>) -> Respon
 data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"gpt-4","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":null}]}
 
 data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"gpt-4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"gpt-4","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}
 
 data: [DONE]
 
@@ -469,8 +470,7 @@ async fn claude_code_protocol_headers_reach_anthropic_without_client_credentials
                 let capture = capture.clone();
                 async move {
                     capture.lock().await.push((headers.clone(), body.clone()));
-                    // Keep both identical bodies inflight to exercise header-aware
-                    // deduplication through the real server and provider boundary.
+                    // Overlap both requests so protocol headers must remain isolated.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     Json(json!({
                         "id": "msg-claude-fixture", "type": "message", "role": "assistant",
@@ -581,7 +581,7 @@ async fn astra_model_catalog_and_messages_use_responses_capabilities() {
     let model = &catalog["data"][0];
     assert_eq!(model["qualified_id"], "openai/gpt-6-astra");
     assert_eq!(
-        model["supported_endpoints"],
+        model["upstream_endpoints"],
         json!(["/chat/completions", "/responses"])
     );
     assert_eq!(
@@ -591,7 +591,7 @@ async fn astra_model_catalog_and_messages_use_responses_capabilities() {
             "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"]
         })
     );
-    assert_eq!(model["capabilities"]["responses"]["streaming"], "required");
+    assert_eq!(model["capabilities"]["responses"]["streaming"], "optional");
     assert_eq!(model["capabilities"]["features"]["sampling"], "unsupported");
     let response = client
         .post(format!("{proxy}/v1/messages"))
@@ -930,8 +930,15 @@ async fn test_openai_chat_completions_streaming() {
 }
 
 #[tokio::test]
-async fn test_openai_responses_requires_streaming() {
-    let mock_url = start_mock_openai().await;
+async fn test_openai_responses_defaults_to_non_streaming() {
+    let app=Router::new().route("/responses",post(|Json(b):Json<serde_json::Value>|async move {
+        assert_eq!(b["stream"],false);
+        assert_eq!(b["store"],false);
+        Json(json!({"object":"response","id":"resp_json","model":"gpt-4","status":"completed","output":[{"id":"item","type":"future","opaque":true}]}))
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let settings = test_settings(&mock_url, "test-token");
     let proxy_url = start_proxy(settings).await;
 
@@ -949,9 +956,13 @@ async fn test_openai_responses_requires_streaming() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["param"], "stream");
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(result["id"], "resp_json");
+    assert_eq!(
+        result["output"][0],
+        json!({"id":"item","type":"future","opaque":true})
+    );
 }
 
 #[tokio::test]

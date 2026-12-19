@@ -1,14 +1,14 @@
-use aisub2api_config::settings::{REASONING_MARKER_MODE_EXTRA_KEY, ReasoningMarkerMode};
-use aisub2api_core::MessagesRequest;
+use crate::messages::MessagesRequest;
+use aisub2api_core::{REASONING_MARKER_MODE_EXTRA_KEY, ReasoningMarkerMode};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TextSegment {
+pub enum TextSegment {
     Text(String),
     Reasoning(String),
 }
 
-pub(crate) fn marker_mode_from_request(request: &MessagesRequest) -> ReasoningMarkerMode {
+pub fn marker_mode_from_request(request: &MessagesRequest) -> ReasoningMarkerMode {
     request
         .extra
         .get(REASONING_MARKER_MODE_EXTRA_KEY)
@@ -19,14 +19,14 @@ pub(crate) fn marker_mode_from_request(request: &MessagesRequest) -> ReasoningMa
         .unwrap_or_default()
 }
 
-pub(crate) fn split_text(text: &str, mode: ReasoningMarkerMode) -> Vec<TextSegment> {
+pub fn split_text(text: &str, mode: ReasoningMarkerMode) -> Vec<TextSegment> {
     let mut splitter = ReasoningTextSplitter::new(mode);
     let mut segments = splitter.push(text);
     segments.extend(splitter.finish());
     segments
 }
 
-pub(crate) struct ReasoningTextSplitter {
+pub struct ReasoningTextSplitter {
     mode: ReasoningMarkerMode,
     legacy: LegacyMarkerSplitter,
 }
@@ -38,14 +38,14 @@ impl Default for ReasoningTextSplitter {
 }
 
 impl ReasoningTextSplitter {
-    pub(crate) fn new(mode: ReasoningMarkerMode) -> Self {
+    pub fn new(mode: ReasoningMarkerMode) -> Self {
         Self {
             mode,
             legacy: LegacyMarkerSplitter::default(),
         }
     }
 
-    pub(crate) fn push(&mut self, text: &str) -> Vec<TextSegment> {
+    pub fn push(&mut self, text: &str) -> Vec<TextSegment> {
         match self.mode {
             ReasoningMarkerMode::Strict | ReasoningMarkerMode::Disabled => {
                 non_empty_text_segment(text)
@@ -55,7 +55,7 @@ impl ReasoningTextSplitter {
         }
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<TextSegment> {
+    pub fn finish(&mut self) -> Vec<TextSegment> {
         match self.mode {
             ReasoningMarkerMode::Strict | ReasoningMarkerMode::Disabled => Vec::new(),
             ReasoningMarkerMode::LegacyTags => self.legacy.finish(),

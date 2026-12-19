@@ -1,6 +1,6 @@
 # aisub2api
 
-**将 ChatGPT/Codex、GitHub Copilot 等 AI 订阅转换为兼容 API。**
+**将 ChatGPT/Codex 订阅转换为兼容 API。**
 
 > Turn the AI subscriptions you already pay for into local Anthropic and OpenAI compatible APIs.
 
@@ -12,16 +12,16 @@
 
 [English](README.md) · [立即安装](#安装) · [快速开始](#快速开始) · [查看 Provider](#支持的-provider)
 
-`aisub2api` 是本地运行的 AI 订阅转 API 工具。它通过 OAuth 接入 ChatGPT/Codex 和 GitHub Copilot 账号，并暴露 Anthropic Messages、OpenAI Chat Completions 和流式 Responses API；API key Provider 与多模型路由作为补充能力保留。项目以单个 Rust 原生二进制运行，零运行时依赖。
+`aisub2api` 是本地运行的 AI 订阅转 API 工具。它通过 OAuth 接入 ChatGPT/Codex 账号，并暴露 Anthropic Messages、OpenAI Chat Completions 和支持 JSON 或 SSE 的 Responses API；API key Provider 与多模型路由作为补充能力保留。项目以单个 Rust 原生二进制运行，零运行时依赖。
 
 ## 为什么选择 aisub2api
 
-- **订阅直接转 API**：通过 OAuth 使用已有 ChatGPT/Codex 和 GitHub Copilot 订阅，无需为同一能力额外维护 API key。
+- **订阅直接转 API**：通过 OAuth 使用已有 ChatGPT/Codex 订阅，无需为同一能力额外维护 API key。
 - **Agent 协议适配**：理解 Anthropic Messages、OpenAI Chat Completions/Responses、tool call、thinking、流式事件和 Codex 请求语义，不是简单 HTTP 转发。
 - **多 Provider 路由**：同一入口也可接入 OpenAI、Anthropic、OpenRouter、Google 和私有兼容服务。
 - **Claude Code 上下文增强**：为符合条件的 ChatGPT 模型提供虚拟 1M 投影、分模型回退窗口、本地上下文预检和自动压缩信号。
 - **按模型能力配置推理**：模型别名、推理强度和能力约束由真实模型元数据驱动，避免发送不支持的参数。
-- **可观察、可运营**：内置 TUI Dashboard、SQLite 历史指标、限流、并发控制、热重载、守护进程和请求去重。
+- **可观察、可运营**：内置 TUI Dashboard、SQLite 历史指标、限流、并发控制、热重载、守护进程和独立请求执行。
 - **单文件部署**：原生 Rust 二进制，零运行时依赖，适合个人工作站和团队网关。
 
 ## 安装
@@ -44,14 +44,15 @@ irm https://github.com/MorseWayne/aisub2api/releases/latest/download/install.ps1
 
 安装脚本会在替换二进制后立即迁移旧状态，并移除安装目录中的旧 `claude-proxy` 可执行文件。如果新目录尚不存在，旧名称下的配置、OAuth token、metrics、日志和模型能力缓存会原子迁移到 `aisub2api`；如果新旧目录同时存在，`aisub2api` 目录保持权威，旧目录会原子归档为 `claude-proxy.legacy-backup*`，既不影响启动也保留人工恢复的可能。未通过安装脚本部署时，同一迁移会在首次运行新版程序时执行。升级前应先停止旧守护进程。
 
+### 从旧版 Copilot 配置升级
+
+GitHub Copilot 已下线。升级前请移除旧 Provider 配置和子表，并将相关模型别名改为可用的上游。加载器会明确拒绝已下线的标识和类型，包括 `github-copilot`，防止误发到自定义网关。原登录文件和历史计量数据会保留。
+
 ## 快速开始
 
 ```bash
 # 添加 OpenAI provider（交互式输入 API key，并自动拉取模型列表）
 aisub2api provider add openai
-
-# 添加 GitHub Copilot provider（自动引导 OAuth 认证）
-aisub2api provider add copilot
 
 # 添加 ChatGPT provider（使用 ChatGPT Pro/Plus 账号 OAuth 认证）
 aisub2api provider add chatgpt
@@ -107,7 +108,6 @@ export ANTHROPIC_API_KEY=freecc
 |----------|----------|---------------|----------|
 | OpenAI | API key | `https://api.openai.com/v1` | 使用 GPT 系列模型或 OpenAI 兼容模型 |
 | Anthropic | API key | `https://api.anthropic.com` | 直接代理官方 Claude API |
-| GitHub Copilot | OAuth | `https://api.githubcopilot.com` | 使用 Copilot 账号作为 Claude Code 上游 |
 | ChatGPT | OAuth | `https://chatgpt.com/backend-api/codex` | 使用 ChatGPT Pro/Plus 账号能力 |
 | OpenRouter | API key | `https://openrouter.ai/api/v1` | 通过统一市场访问多家模型 |
 | Google | API key | `https://generativelanguage.googleapis.com/v1beta` | 接入 Gemini / Google 兼容接口 |
@@ -119,20 +119,20 @@ export ANTHROPIC_API_KEY=freecc
 ```text
 Claude Code / SDK / Client
         │
-        │ Anthropic Messages API
+        │ Messages / Chat Completions / Responses
         ▼
-aisub2api /v1/messages
+aisub2api 推理入口
         │
         ├─ 认证：x-api-key 或 Authorization: Bearer
         ├─ 限流：按 API key 的 token bucket
         ├─ 并发：全局并发 + 单 Provider 并发
         ├─ 路由：model alias 或 provider_id/upstream_model
-        ├─ 去重：相同并发请求共享同一个上游流
-        ├─ 转换：OpenAI/兼容流转换为 Anthropic SSE
+        ├─ 计划与执行，每个生成请求独立运行
+        ├─ 同协议保留，跨协议直接转换，统一处理终态
         └─ 指标：实时内存统计 + SQLite 历史持久化
         │
         ▼
-OpenAI / Anthropic / Copilot / ChatGPT / OpenRouter / Google / Custom
+OpenAI / Anthropic / ChatGPT / OpenRouter / Google / Custom
 ```
 
 ### 模型路由
@@ -211,7 +211,7 @@ aisub2api tui
 
 TUI 提供 8 个页面：Dashboard、Providers、Server、Limits、HTTP、Logging、Model、System。
 
-Dashboard 和 Providers 详情都能查看本地授权账号：ChatGPT 优先显示完整邮箱，没有邮箱时显示完整账号 ID；Copilot 显示 GitHub 的 `@用户名`。看板空间不足时，可在 Providers 里选中对应配置，按 `i` 查看完整账号。账号展示不会透露 API Key 或登录令牌。
+Dashboard 和 Providers 详情都能查看本地授权账号：ChatGPT 优先显示完整邮箱，没有邮箱时显示完整账号 ID。看板空间不足时，可在 Providers 里选中对应配置，按 `i` 查看完整账号。账号展示不会透露 API Key 或登录令牌。
 
 同一类型的多个 Provider 配置共用一份授权。旧授权如果只保留了脱敏邮箱，且没有其他身份信息，会显示 `identity unknown`。这不代表必须重新登录；要确认授权是否还能用，请在 Providers 里按 `t` 测试。
 
@@ -260,7 +260,7 @@ ChatGPT 使用 OAuth，因此 Providers 详情里的 **API Key** 会显示为 `O
 
 如果需要修改 `Base URL` 或 `Proxy`：在 Providers 详情页按 `→` / `Enter` 进入详情，移动到字段后按 `e` 编辑，确认后按 `Ctrl+S` 保存。
 
-使用 Pi 0.76.0+ 作为客户端时，自动化脚本可以用 `pi --session-id <id>` 固定项目内会话。aisub2api 会把安全的客户端 session header 转成 ChatGPT prompt-cache / continuation key，稳定 session id 有助于提高 ChatGPT/Codex 的缓存亲和性。
+使用 Pi 0.76.0+ 作为客户端时，自动化脚本可以用 `pi --session-id <id>` 固定项目内会话。稳定的客户端 session header 可作为缓存提示。能否复用会话历史须单独验证。
 
 高级场景可以在 TOML 里覆盖 ChatGPT Codex 请求身份头；默认值通常不需要修改，默认会使用 Codex 风格的 `originator` 和 `User-Agent`。`User-Agent` 会优先使用本地 `codex --version` 探测到的版本；探测失败时使用内置默认值：
 
@@ -270,6 +270,7 @@ ChatGPT 使用 OAuth，因此 Providers 详情里的 **API Key** 会显示为 `O
 # user_agent = "codex_cli_rs/1.0.0 (aisub2api)"
 # transport = "auto"       # "auto"、"websocket" 或 "sse"
 # responses_lite = "auto"  # "auto"、"on" 或 "off"
+# trusted_session_continuation = false  # 仅供隔离的单一可信调用方开启
 # claude_code_context = "auto" # "standard" 可关闭虚拟 1M 投影
 
 # 可选：在线 /models 目录不可用或需要本地强制覆盖时使用。
@@ -332,7 +333,7 @@ responses_lite = true
 
 显示中的 `default`、`override`、`provider` 分别表示工具默认、逐模型覆盖和全局强制；`Auto (catalog)` 表示还需由 provider 的目录决定，界面不会猜测结果。覆盖项属于同一个 provider/model，所有引用它的别名共享；这也影响该 provider 的原生 Responses 请求。
 
-所有新建 ChatGPT 映射默认使用 `high`。TUI 的 Reasoning picker 对所有 Provider 都按当前模型声明的 `reasoning_effort_levels` 过滤，并在打开时按需拉取、缓存模型能力；能力明确为空时只显示 `unset`，拿不到能力或使用目录外的自定义模型时才显示完整兼容列表。以 GPT-5.6 为例，Sol/Terra 显示 `low` 到 `ultra`，Luna 只显示 `low` 到 `max`，不会再给 Luna 显示 `default`、`none` 或 `minimal`。`unset` 用于清除代理侧强制覆盖。`ultra` 遵循 Codex 语义：上游请求发送 `max`；支持 `ultra` 的 Sol/Terra/Astra 模型且请求包含委派工具时，同时启用主动多代理指令，否则仅按 `max` 发送并记录警告。Luna 不支持 `ultra`，会降为 `max`。
+所有新建 ChatGPT 映射默认使用 `high`。TUI 的 Reasoning picker 对所有 Provider 都按当前模型声明的 `reasoning_effort_levels` 过滤，并在打开时按需拉取、缓存模型能力；能力明确为空时只显示 `unset`，拿不到能力或使用目录外的自定义模型时才显示完整兼容列表。以 GPT-5.6 为例，Sol/Terra 显示 `low` 到 `ultra`，Luna 只显示 `low` 到 `max`，不会再给 Luna 显示 `default`、`none` 或 `minimal`。`unset` 用于清除代理侧强制覆盖。`ultra` 优先使用模型目录中有效的推理档位映射，离线时使用内置档位。工具名称不会触发委派指令，是否委派由客户端控制。
 
 #### Claude Code 虚拟 1M 与真实上游窗口
 
@@ -462,21 +463,6 @@ api_key = "sk-ant-..."
 base_url = "https://api.anthropic.com"
 provider_type = "anthropic"
 
-# GitHub Copilot provider（OAuth 自动认证，无需 api_key）
-[providers.copilot]
-base_url = "https://api.githubcopilot.com"
-provider_type = "copilot"
-
-[providers.copilot.copilot]
-oauth_app = "vscode"                    # OAuth 应用: "vscode" 或 "opencode"
-small_model = "gpt-5-mini"              # warmup 降级模型
-max_thinking_tokens = 16000              # 最大思考 token 数
-enable_warmup = true                     # 启用 warmup 检测（无工具请求自动降级）
-enable_tool_result_merge = true          # 启用 tool_result 合并
-enable_compact_detection = true          # 启用 compact/auto-continue 检测
-enable_agent_marking = true              # 启用子 agent 流量标记
-enable_responses_api = true              # 对 Copilot 启用 Responses API 路径
-
 # ChatGPT provider（OAuth 自动认证，无需 api_key）
 [providers.chatgpt]
 base_url = "https://chatgpt.com/backend-api/codex"
@@ -514,7 +500,8 @@ provider_max_concurrency = 4            # 单个上游 provider 最大并发请�
 provider_max_concurrency_queue = 16     # 单个 provider 并发等待队列长度
 model_cache_ttl_seconds = 3600          # 上游模型列表缓存时长（秒）
 max_request_body_bytes = 16777216       # 推理请求的 JSON 正文上限（16 MiB）
-max_non_stream_response_bytes = 33554432 # stream=false 保留的逻辑 ProviderEvent 上限（32 MiB）
+max_non_stream_response_bytes = 33554432 # 非流式响应聚合预算（32 MiB）
+max_retained_state_bytes = 33554432      # 协议状态和待发事件的逻辑字节上限（32 MiB）
 
 [http]
 read_timeout = 300                      # 上游读取超时（秒）
@@ -541,28 +528,36 @@ raw_sse_events = false
 
 ### 代理接口
 
+[推理引擎重建与升级说明](docs/reviews/2026-12-19-inference-final-validation.md)
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/health` | 健康检查 |
 | `POST` | `/v1/messages` | Anthropic Messages API 代理 |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions 兼容代理 |
-| `POST` | `/v1/responses` | Codex 原生流式 Responses 代理 |
+| `POST` | `/v1/responses` | 原生 Responses 代理，支持 JSON 与 SSE |
 | `GET` | `/v1/responses` | 返回 `426`，让 Codex 从 WebSocket 降级到 HTTP |
 | `GET` | `/v1/models` | 获取可用模型列表 |
 
-Chat Completions 为已配置的 Provider 保留流式和非流式兼容。Responses 接口的范围
-更窄：必须使用 `stream: true`，并且只能路由到原生 OpenAI 或 ChatGPT Responses
-Provider。请求项和 SSE 事件不会先转换成 Anthropic Messages，因此会保留 Responses
-Lite、configuration update、带 namespace 的工具输出和 V2 compaction 项。
+Chat Completions 和 Responses 默认返回 JSON。设置 `stream: true` 可接收 SSE。
+原生 Responses 支持 OpenAI 和 ChatGPT Provider。ChatGPT 上游固定使用流式，
+客户端请求 JSON 时由代理在配置的响应预算内聚合。原生输出项保留 ID、引用和扩展。
+缺失有效终态、损坏的 JSON 或截断的传输会返回错误。
+
+Chat 可以直接使用上游 Chat，也可以映射到 Responses 或 Messages。使用 Responses
+上游时，Chat 的 `response_format` 和 Messages 的 `output_config.format` 映射到
+`text.format`。函数声明、严格模式和工具选择随请求保留，工具名不会触发协议改写。
 
 Responses 接口仍按无状态模式工作：`store: true`、`background: true`、
 `previous_response_id` 和 `conversation` 会明确返回错误。暂不暴露下游 Responses
 WebSocket；GET 探测会返回 `426 Upgrade Required`，让 Codex 立即改走 HTTP。
 
 `GET /v1/models` 会在 `capabilities.responses` 中提供按 Provider 区分的 Responses
-约束，包括必须使用的流式模式、无状态与存储行为、支持的输入形态、Structured
+约束，包括可选的流式模式、无状态与存储行为、支持的输入形态、Structured
 Outputs 能力和不支持的参数。每个模型还会返回 `provider` 和可直接路由的
 `qualified_id`，调用方无需再从未限定的模型名猜测 Provider 能力。
+
+`supported_endpoints` 列出请求计划可选择的客户端入口，`upstream_endpoints` 列出目录中记录的上游端点。自定义 Chat 兼容服务默认使用 Chat 上游。Chat 转 Messages 时，未指定输出上限的请求默认使用 4096 个 token，目录上限更低时使用该上限。无法等价映射的内容、工具或推理档位会在发出前明确拒绝。
 
 对于 ChatGPT Provider，字符串 `input` 会自动归一化为输入项列表。仅在选择 Lite 时，
 才自动补齐 `reasoning.context=all_turns` 和 `parallel_tool_calls=false`。
@@ -576,11 +571,19 @@ Messages 和原生 Responses（包括工具自动审核请求）均适用，其�
 
 服务档位只在请求或配置指定时发送；显式 `flex` 不会因为目录缺少该档位而被移除，目录中的默认档位提示也不会隐式启用 priority。Flex 容量不足在开流前返回 HTTP 503 和 `x-should-retry: false`。
 
+`providers.<id>.runtime.retry.max_attempts` 限制单次生成请求的总发送次数。HTTP、WebSocket、旧父 ID 重试、认证刷新后的重发和压缩回退共享次数。`x-should-retry: false` 禁止重发。HTTP 408、409、500、502 和 504 需要上游明确允许重试。预算耗尽会保留当前凭据。开启观测后可通过 `upstream_attempts` 查看实际尝试次数。鉴权后排队期间发生重载，请求在发送前返回 503。
+
+生成请求不会自动跟随重定向，请配置最终上游地址。HTTP 和流式错误使用同一重放规则。普通服务端错误即使发生在正文输出前，也需要明确的重试许可。凭据在绑定和发送时分别核对，版本变化时会在提交前失败。
+
 Responses 错误会保留服务端重试建议和请求 ID。HTTP 等待建议超过 5 秒时，代理交还调用方安排重试，不提前重试。未知的不完整响应原因在 Messages/Chat 翻译路径报告为错误；原生 Responses 保留原始终止事件。长度截断和内容过滤保持已有结束原因映射，用量仍被记录。收到终止 SSE 事件后立即结束上游读取。
 
 模型不存在和音频校验错误在 HTTP、SSE、WebSocket 中均按终止错误处理。策略限制路由容量不足仍可重试，下游返回 529 并保留上游 `Retry-After` 建议。
 
-最后一个流式消费者断开后，Proxy 会立即停止上游读取；仍有其他共享消费者时继续传输。ChatGPT 客户端仅在已知 HTTPS/WSS ChatGPT 域名存储上游 `__oailb` 路由 Cookie，并在同一 provider 的 HTTP 与 WebSocket 之间共享，遵守域名、路径、安全传输和过期规则。WebSocket 连接及续接状态按凭证所有者和路由配置隔离。
+每个生成请求独立执行，客户端断开时释放对应资源。开启可信续传时，只有通过终态核对且成功交给 HTTP 层的完整响应才能作为下一轮基线。服务端入队成功无法证明客户端已读完响应。连接复用与历史续传分别记录，日志中的 `continuation_cache_outcome` 表示是否实际保存了基线。并发的相同请求会分别消耗上游额度。代理不主动裁剪历史和工具结果，资源超限会明确报错。ChatGPT 无法强制执行请求的输出上限时会返回 `x-aisub2api-output-limit: not-enforced` 响应头。必须执行硬上限的请求应使用能兑现此约束的 Provider。当前通道禁用并行工具且请求明确要求启用时会返回 400。
+
+WebSocket 连接池可独立复用。默认 `trusted_session_continuation = false`，每轮发送全量历史。仅在单个可信调用方独占会话 ID 时开启。共享服务令牌的部署请保持关闭。历史编辑、输出项不全、身份不明、连接发生变化都会使增量失效。发送后无法判断上游是否已接受的请求不会透明重放。
+
+ChatGPT 客户端仅在已知 HTTPS/WSS ChatGPT 域名存储上游 `__oailb` 路由 Cookie，并在同一 provider 的 HTTP 与 WebSocket 之间共享，遵守域名、路径、安全传输和过期规则。WebSocket 连接及续接状态按凭证所有者和路由配置隔离。
 
 使用 `transport = "auto"` 时，触发回退的临时 WebSocket 故障会让该 provider 实例使用 HTTP/SSE 五分钟。上游 `Retry-After` 指定更长时间时，代理按上游要求等待。冷却结束后的下一个请求使用完整输入建立新连接。握手收到 HTTP 426 时，代理持续使用 HTTP/SSE，直到 provider 重载。
 
@@ -636,6 +639,9 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "你好"}],
 )
 print(response.choices[0].message.content)
+
+result = client.responses.create(model="chatgpt/gpt-6-astra", input="Hello")
+print(result.output_text)
 ```
 
 JavaScript SDK：
@@ -733,10 +739,9 @@ for await (const event of stream) {
 | Anthropic Messages API 兼容 | 对 Claude Code/SDK 暴露熟悉的 `/v1/messages` 接口 |
 | OpenAI 流式转换 | 将 OpenAI Chat Completion SSE 转为 Anthropic SSE |
 | Anthropic 透传 | 支持官方 Anthropic API 和自定义 Anthropic 兼容端点 |
-| Copilot OAuth | 自动完成 GitHub OAuth，模拟 VS Code/Copilot 请求头 |
 | ChatGPT OAuth | 使用 ChatGPT 账号 device flow，token 保存在本机配置目录 |
 | Provider 模型缓存 | 启动时预热模型列表，TUI/CLI 可复用缓存 |
-| 重复请求去重 | 相同并发请求共享一次上游调用，减少浪费 |
+| 请求隔离 | 并发请求独立执行并独立取消，连接池仍可复用 |
 | 限流与并发 | API key 级限流、全局并发、单 Provider 并发保护 |
 | 热重载 | 文件监听和 SIGUSR1 均可触发配置 reload |
 | 持久化指标 | 请求、错误、延迟、模型 token 用量写入 SQLite |
@@ -747,17 +752,17 @@ for await (const event of stream) {
 
 | 工具 | 核心定位 | aisub2api 的差异 |
 |------|----------|---------------------|
-| LiteLLM Proxy | 通用 LLM 网关，覆盖大量模型 API | aisub2api 聚焦把 ChatGPT/Codex、Copilot 等订阅账号通过 OAuth 暴露为兼容 API，并保留 agent 协议语义 |
+| LiteLLM Proxy | 通用 LLM 网关，覆盖大量模型 API | aisub2api 聚焦把 ChatGPT/Codex 订阅账号通过 OAuth 暴露为兼容 API，并保留 agent 协议语义 |
 | OpenRouter | 托管式多模型路由平台 | aisub2api 直接复用本地订阅账号，也可把 OpenRouter 作为补充上游 |
 | LocalAI / vLLM | 本地模型推理服务 | aisub2api 不负责推理，而是统一转发到云端、账号型或私有兼容上游 |
-| one-api / new-api | 多渠道 API 分发与管理面板 | aisub2api 更适合开发者本机的订阅转 API 场景，内置 ChatGPT/Copilot OAuth 与 agent 协议适配 |
+| one-api / new-api | 多渠道 API 分发与管理面板 | aisub2api 更适合开发者本机的订阅转 API 场景，内置 ChatGPT OAuth 与 agent 协议适配 |
 | 简单反向代理 | HTTP 转发 | aisub2api 会理解 Anthropic/OpenAI 协议、模型路由、流式事件、token 指标和 Provider 生命周期 |
 
 如果你已经有 LiteLLM、one-api、new-api 或自建 OpenAI 兼容网关，可以继续把它们作为 API-key 上游；`aisub2api` 的核心价值仍是把订阅账号转换成 Claude Code、Codex 等客户端可使用的兼容 API。
 
 ## 典型使用场景
 
-- **订阅账号转 API**：通过 OAuth 把 Copilot / ChatGPT 账号能力暴露为 Anthropic 或 OpenAI 兼容接口。
+- **订阅账号转 API**：通过 OAuth 把 ChatGPT 账号能力暴露为 Anthropic 或 OpenAI 兼容接口。
 - **Claude Code 多模型切换**：在一个终端会话里用不同 alias 切换 GPT、Claude、Gemini 或 OpenRouter 模型。
 - **团队内统一出口**：给团队提供一个 Anthropic 兼容入口，同时在本地记录用量和延迟。
 - **企业网络环境**：通过代理和额外 CA 证书访问上游模型服务。

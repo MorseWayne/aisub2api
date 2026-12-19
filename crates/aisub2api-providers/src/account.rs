@@ -4,7 +4,7 @@ use std::{fs, io, io::Read, path::Path};
 
 use aisub2api_config::settings::ProviderType;
 
-use crate::{chatgpt::ChatGptAuth, copilot::auth::CopilotAuth};
+use crate::chatgpt::ChatGptAuth;
 
 /// Returns a display-safe account label, `not signed in`, or `identity unknown`.
 /// Non-OAuth providers return `None`. Does not initialize a provider, create
@@ -12,7 +12,6 @@ use crate::{chatgpt::ChatGptAuth, copilot::auth::CopilotAuth};
 pub fn cached_account(provider_type: ProviderType) -> Option<String> {
     let account = match provider_type {
         ProviderType::ChatGPT => ChatGptAuth::cached_account_in(&ChatGptAuth::token_dir()),
-        ProviderType::Copilot => CopilotAuth::cached_account_in(&CopilotAuth::token_dir()),
         _ => return None,
     };
     Some(account_label(account))
@@ -75,19 +74,24 @@ pub(crate) fn read_record(path: &Path, limit: u64) -> io::Result<String> {
 pub(crate) fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
     use io::Write;
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let staging = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = options.open(&staging)?;
+    let result = (|| {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
     }
-    file.write_all(body.as_bytes())
+    result
 }
 
 #[cfg(test)]
@@ -103,19 +107,8 @@ mod tests {
             account_label(ChatGptAuth::cached_account_in(&dir)),
             "not signed in"
         );
-        assert_eq!(
-            account_label(CopilotAuth::cached_account_in(&dir)),
-            "not signed in"
-        );
         assert!(!dir.exists());
         fs::create_dir(&dir).unwrap();
-        let path = dir.join("github_token");
-        fs::write(&path, "opaque-old-grant\n").unwrap();
-        assert_eq!(
-            account_label(CopilotAuth::cached_account_in(&dir)),
-            "identity unknown"
-        );
-        assert_eq!(fs::read_to_string(path).unwrap(), "opaque-old-grant\n");
         fs::write(dir.join("token.json"), "corrupt record").unwrap();
         assert_eq!(
             account_label(ChatGptAuth::cached_account_in(&dir)),

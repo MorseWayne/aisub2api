@@ -290,17 +290,6 @@ fn render_provider_detail(f: &mut Frame, app: &App, area: Rect) {
     };
     widgets::render_field(f, rows[status_row], "Status", &status, false, false);
 
-    // Copilot info (read-only)
-    if pt == ProviderType::Copilot
-        && let Some(ref cc) = cfg.copilot
-    {
-        let info = format!(
-            "oauth={} small={} warmup={}",
-            cc.oauth_app, cc.small_model, cc.enable_warmup
-        );
-        widgets::render_field(f, rows[info_row], "Copilot", &info, false, false);
-    }
-
     // Actions hint at bottom
     let hints = if detail_focused {
         let mut hints = vec![
@@ -580,7 +569,6 @@ fn overflow_hint_line(width: usize) -> Line<'static> {
 fn provider_type_short_name(provider_type: &ProviderType) -> &str {
     match provider_type {
         ProviderType::ChatGPT => "ChatGPT",
-        ProviderType::Copilot => "Copilot",
         other => other.display_name(),
     }
 }
@@ -632,7 +620,6 @@ fn provider_compatibility_label(provider_type: &ProviderType) -> &'static str {
             "OpenAI-compatible"
         }
         ProviderType::Anthropic => "Anthropic-compatible",
-        ProviderType::Copilot => "Copilot OAuth",
         ProviderType::ChatGPT => "ChatGPT OAuth",
     }
 }
@@ -681,10 +668,7 @@ fn provider_status_detail(app: &App, id: &str, cfg: &ProviderConfig) -> (String,
 mod tests {
     use super::*;
     use crate::tui::app::{CachedOAuthAccount, NavItem};
-    use aisub2api_config::{
-        Settings,
-        settings::{ChatGptProviderConfig, CopilotProviderConfig},
-    };
+    use aisub2api_config::{Settings, settings::ChatGptProviderConfig};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn render_buffer_lines(app: &App, width: u16, height: u16) -> Vec<String> {
@@ -778,10 +762,6 @@ mod tests {
             base_url: provider_type.default_base_url().to_string(),
             proxy: String::new(),
             provider_type: Some(provider_type.clone()),
-            copilot: (provider_type == ProviderType::Copilot).then(|| CopilotProviderConfig {
-                oauth_app: "vscode".into(),
-                ..CopilotProviderConfig::default()
-            }),
             chatgpt: (provider_type == ProviderType::ChatGPT).then(ChatGptProviderConfig::default),
             runtime: Default::default(),
             reasoning_markers: Default::default(),
@@ -904,48 +884,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_copilot_detail_shows_oauth_account_shared_note_and_copilot_info() {
-        let mut settings = Settings::default();
-        settings.providers.clear();
-        settings
-            .providers
-            .insert("copilot".into(), test_provider(ProviderType::Copilot));
-        settings
-            .providers
-            .insert("copilot-work".into(), test_provider(ProviderType::Copilot));
-
-        let mut app = App::new(settings);
-        app.nav = NavItem::Providers;
-        app.focus = Focus::Content;
-        app.provider_focus = ProviderFocus::Detail;
-        app.oauth_accounts.push(CachedOAuthAccount {
-            provider_type: ProviderType::Copilot,
-            summary: "octocat".into(),
-        });
-
-        assert_eq!(app.provider_detail_field_count(), 5);
-
-        for (width, height) in [(120, 32), (80, 24)] {
-            let content = render_buffer_text(&app, width, height);
-            assert!(content.contains("OAuth Account"), "{width}x{height}");
-            assert!(content.contains("octocat"), "{width}x{height}");
-            assert!(
-                content.contains("Shared by 2 Copilot configs"),
-                "{width}x{height}"
-            );
-            assert!(content.contains("Check"), "{width}x{height}");
-            assert!(content.contains("Not checked"), "{width}x{height}");
-            assert!(content.contains("oauth=vscode"), "{width}x{height}");
-            if width >= 120 {
-                assert!(
-                    content.contains("Shared by 2 Copilot configs: copilot, copilot-work"),
-                    "{width}x{height}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn eighty_by_twenty_four_wraps_full_long_email_and_shared_note() {
         let full_email = "engineering-team-prod+subaccount@department.example-company.com";
         let mut settings = Settings::default();
@@ -985,19 +923,14 @@ mod tests {
     }
 
     #[test]
-    fn eighty_by_twenty_four_wraps_full_account_id_and_copilot_login() {
+    fn eighty_by_twenty_four_wraps_full_account_id() {
         let full_account_id = "acct_01JXYZ9876543210ABCDEFGH1234567890-workspace-prod";
-        let full_login = "@very-long-enterprise-copilot-bot-account-login";
 
         let mut settings = Settings::default();
         settings.providers.clear();
         settings
             .providers
             .insert("chatgpt".into(), test_provider(ProviderType::ChatGPT));
-        settings
-            .providers
-            .insert("copilot".into(), test_provider(ProviderType::Copilot));
-
         let mut app = App::new(settings);
         app.nav = NavItem::Providers;
         app.focus = Focus::Content;
@@ -1006,24 +939,12 @@ mod tests {
             provider_type: ProviderType::ChatGPT,
             summary: full_account_id.into(),
         });
-        app.oauth_accounts.push(CachedOAuthAccount {
-            provider_type: ProviderType::Copilot,
-            summary: full_login.into(),
-        });
-
         let chatgpt_idx = app
             .settings
             .providers
             .keys()
             .position(|id| id == "chatgpt")
             .unwrap();
-        let copilot_idx = app
-            .settings
-            .providers
-            .keys()
-            .position(|id| id == "copilot")
-            .unwrap();
-
         app.content_idx = chatgpt_idx;
         let lines = render_buffer_lines(&app, 80, 24);
         let content = lines.concat();
@@ -1031,15 +952,6 @@ mod tests {
         assert_eq!(reconstruct_detail_oauth_account(&inner), full_account_id);
         assert!(content.contains("Check"));
         assert!(content.contains("Responses Lane"));
-        assert!(content.contains("Status"));
-
-        app.content_idx = copilot_idx;
-        let lines = render_buffer_lines(&app, 80, 24);
-        let content = lines.concat();
-        let inner = detail_pane_inner_lines(&lines);
-        assert_eq!(reconstruct_detail_oauth_account(&inner), full_login);
-        assert!(content.contains("Check"));
-        assert!(content.contains("oauth=vscode"));
         assert!(content.contains("Status"));
     }
 

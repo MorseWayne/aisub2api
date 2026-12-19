@@ -1,6 +1,6 @@
 # aisub2api
 
-**Turn ChatGPT/Codex, GitHub Copilot, and other AI subscriptions into compatible APIs.**
+**Turn ChatGPT/Codex subscriptions into compatible APIs.**
 
 > Turn the AI subscriptions you already pay for into local Anthropic- and OpenAI-compatible APIs.
 
@@ -12,16 +12,16 @@
 
 [中文](README_ZH.md) · [Install](#install) · [Quick Start](#quick-start) · [Configuration](#configuration)
 
-`aisub2api` is a local subscription-to-API tool. It signs in to ChatGPT/Codex and GitHub Copilot with OAuth and exposes Anthropic Messages, OpenAI Chat Completions, and streaming Responses APIs. API-key providers and multi-model routing remain available as supporting capabilities. It ships as one native Rust binary with zero runtime dependencies.
+`aisub2api` is a local subscription-to-API tool. It signs in to ChatGPT/Codex with OAuth and exposes Anthropic Messages, OpenAI Chat Completions, and Responses APIs with JSON or streaming output. API-key providers and multi-model routing remain available as supporting capabilities. It ships as one native Rust binary with zero runtime dependencies.
 
 ## Why aisub2api
 
-- **Convert subscriptions into APIs**: Use existing ChatGPT/Codex and GitHub Copilot subscriptions through OAuth without maintaining another API key for the same access.
+- **Convert subscriptions into APIs**: Use existing ChatGPT/Codex subscriptions through OAuth without maintaining another API key for the same access.
 - **Preserve agent protocol semantics**: Handle Anthropic Messages, OpenAI Chat Completions/Responses, tool calls, thinking, streaming events, and Codex request behavior instead of merely forwarding HTTP.
 - **Route across providers**: The same endpoint can also use OpenAI, Anthropic, OpenRouter, Google, and private compatible services.
 - **Extend Claude Code context**: Eligible ChatGPT models get virtual 1M projection, model-specific fallback windows, local context preflight, and automatic compaction signals.
 - **Respect model capabilities**: Model aliases and reasoning-effort choices follow real capability metadata instead of sending unsupported values.
-- **Operate with confidence**: Built-in TUI dashboard, persistent SQLite metrics, rate limits, concurrency controls, hot reload, daemon mode, and request deduplication.
+- **Operate with confidence**: Built-in TUI dashboard, persistent SQLite metrics, rate limits, concurrency controls, hot reload, daemon mode, and isolated generation requests.
 - **Deploy one file**: A native Rust binary for both local workstations and shared team gateways.
 
 ## Install
@@ -44,14 +44,15 @@ Or download from [GitHub Releases](https://github.com/MorseWayne/aisub2api/relea
 
 The installer migrates legacy state immediately after replacing the binary and removes the legacy `claude-proxy` executable from the install directory. If the new directory does not exist, legacy configuration, OAuth tokens, metrics, logs, and model capability caches are moved atomically to `aisub2api`. If both directories exist, the `aisub2api` directory remains authoritative and the legacy directory is atomically archived as `claude-proxy.legacy-backup*`, keeping it recoverable without affecting startup. Deployments that do not use the installer perform the same migration on the first run of the new binary. Stop the old daemon before upgrading.
 
+### Upgrading from a Copilot configuration
+
+GitHub Copilot is offline. Remove the old provider section, including its nested options, and point every affected alias at a supported provider before upgrading. The loader rejects retired provider IDs and types, including `github-copilot`, to prevent accidental forwarding to a custom gateway. Existing login files and historical metrics are left untouched.
+
 ## Quick Start
 
 ```bash
 # Add a provider (auto-fetches available models for default selection)
 aisub2api provider add openai
-
-# Add GitHub Copilot (auto OAuth authentication)
-aisub2api provider add copilot
 
 # Add ChatGPT (OAuth with a ChatGPT Pro/Plus account)
 aisub2api provider add chatgpt
@@ -125,7 +126,7 @@ Only a healthy, identifiable Linux `server start --daemon` instance of **this in
 aisub2api tui                        # Launch interactive terminal UI config interface
 ```
 
-Dashboard and Providers → Detail show the locally saved OAuth account: the full email address for ChatGPT (or the full account ID if no email is available), and a GitHub `@login` for Copilot. If the dashboard shortens a long value, select the provider and press `i` to see the complete account. The account display never shows API keys or tokens.
+Dashboard and Providers → Detail show the saved ChatGPT email address or the full account ID when no email address is available. If the dashboard shortens a long value, select the provider and press `i` to see the complete account. The account display never shows API keys or tokens.
 
 Configurations of the same provider type share one login. An older grant with only a masked email and no other identity information shows `identity unknown`. This doesn't mean you need to sign in again. Press `t` in Providers to test the connection.
 
@@ -141,19 +142,6 @@ api_key = "sk-..."
 base_url = "https://api.openai.com/v1"
 proxy = ""                              # Optional HTTP proxy
 
-# GitHub Copilot provider (OAuth auto-authentication, no api_key needed)
-[providers.copilot]
-base_url = "https://api.githubcopilot.com"
-
-[providers.copilot.copilot]
-oauth_app = "vscode"                    # OAuth app: "vscode" or "opencode"
-small_model = "gpt-5-mini"             # Warmup fallback model
-max_thinking_tokens = 16000             # Maximum thinking tokens
-enable_warmup = true                    # Enable warmup detection (route tool-less requests to small model)
-enable_tool_result_merge = true         # Enable tool_result merging (reduce premium billing)
-enable_compact_detection = true         # Enable compact/auto-continue detection
-enable_agent_marking = true             # Enable sub-agent traffic marking
-
 # ChatGPT provider (OAuth auto-authentication, no api_key needed)
 [providers.chatgpt]
 base_url = "https://chatgpt.com/backend-api/codex"
@@ -165,6 +153,7 @@ base_url = "https://chatgpt.com/backend-api/codex"
 # transport = "auto"       # "auto", "websocket", or "sse"
 # websocket_startup_timeout_seconds = 30 # Total send/first-response budget; generation uses its existing idle timeout.
 # responses_lite = "auto"  # "auto", "on", or "off"
+# trusted_session_continuation = false  # Only for an isolated, single-caller deployment
 
 # Optional: override ChatGPT/Codex model capabilities when upstream changes ahead of a release.
 # Set context_window to override the account catalog and the 872K built-in fallback.
@@ -201,7 +190,8 @@ max_concurrency_queue = 32              # Requests allowed to wait for global co
 provider_max_concurrency = 4            # Max concurrent upstream requests per provider
 provider_max_concurrency_queue = 16     # Requests allowed to wait per provider
 max_request_body_bytes = 16777216       # Maximum incoming JSON size for inference requests (16 MiB)
-max_non_stream_response_bytes = 33554432 # Logical ProviderEvent bytes retained for stream=false (32 MiB)
+max_non_stream_response_bytes = 33554432 # Buffered response budget (32 MiB)
+max_retained_state_bytes = 33554432      # Protocol state and deferred frames (32 MiB)
 
 [http]
 read_timeout = 300                      # Upstream read timeout (seconds)
@@ -219,10 +209,10 @@ raw_sse_events = false                  # Log raw SSE events
 ```
 
 Response limits are enabled by default and measured in bytes. Oversized non-streaming
-responses fail before downstream headers are committed with an upstream `502` error;
-oversized streaming SSE frames terminate the already-started stream with an in-band
-protocol error. The non-stream budget counts the logical retained normalized and native
-event payloads, rather than exact allocator usage.
+responses return a `502` before the server commits response headers. An oversized
+SSE frame ends a running stream with a protocol error. The buffered budget applies
+only to JSON delivery. A separate logical byte limit bounds retained item state
+and pending output. Neither setting measures allocator usage or process RSS.
 
 `xhigh` remains supported for older configs; when newer Codex/ChatGPT upstreams advertise native `max`, you can use `max` in model capabilities or alias `reasoning_effort`.
 
@@ -236,21 +226,27 @@ Claude model names (e.g., `claude-opus-4-20250514`) are automatically resolved t
 
 ### Proxy Endpoints
 
+[Inference engine migration and test results (Chinese)](docs/reviews/2026-12-19-inference-final-validation.md)
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Health check |
 | `POST` | `/v1/messages` | Anthropic Messages API proxy |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions-compatible proxy |
-| `POST` | `/v1/responses` | Native streaming Codex Responses proxy |
+| `POST` | `/v1/responses` | Stateless Responses with JSON or SSE output |
 | `GET` | `/v1/responses` | Returns `426` so Codex falls back from WebSocket to HTTP |
 | `GET` | `/v1/models` | List available models |
 
-Chat Completions supports streaming and non-streaming compatibility across the
-configured providers. The Responses endpoint is deliberately narrower: it
-requires `stream: true` and routes only to native OpenAI or ChatGPT Responses
-providers. Request items and SSE events are preserved instead of being
-translated through the Anthropic Messages format, including Responses Lite,
-configuration updates, namespaced tool output, and V2 compaction items.
+Chat Completions and Responses return JSON by default. Set `stream: true` for SSE.
+The public Responses endpoint is available on native OpenAI and ChatGPT providers.
+ChatGPT always streams upstream. For a JSON client the proxy aggregates the result
+within the configured response budget. Native output items retain their identity,
+annotations and extensions. An interrupted stream or malformed result is an error.
+
+Chat can use a native Chat upstream or a direct mapping to Responses or Messages.
+For a Responses upstream, Chat `response_format` and Messages `output_config.format`
+map to `text.format`. The explicit function schema, strictness and tool choice travel
+with the request. A tool named Bash remains a function when declared as one.
 
 The Responses endpoint remains stateless. `store: true`, `background: true`,
 `previous_response_id`, and `conversation` are rejected. Downstream Responses
@@ -258,11 +254,16 @@ WebSocket transport is not exposed; its GET probe returns `426 Upgrade
 Required` so Codex immediately retries over HTTP.
 
 `GET /v1/models` exposes provider-scoped Responses constraints under
-`capabilities.responses`, including the required streaming mode, stateless and
+`capabilities.responses`, including streaming availability, stateless and
 storage behavior, accepted input shapes, Structured Outputs support, and
 unsupported parameters. Each model also includes `provider` and a routable
 `qualified_id`, so clients do not have to infer provider-specific behavior from
-an unqualified model name.
+an unqualified model name. `supported_endpoints` lists client routes selected by
+the same planner used at dispatch. `upstream_endpoints` lists model catalog paths.
+Custom Chat-compatible providers use Chat upstream by default. A Chat request
+translated to Messages without an output budget defaults to 4,096 tokens or
+the catalog ceiling if lower. The proxy rejects unsupported explicit effort,
+unrepresentable content and incompatible tool definitions before sending.
 
 For the ChatGPT provider, string `input` is normalized to an input-item list.
 When Lite is selected, its requirements (`reasoning.context=all_turns` and
@@ -270,6 +271,9 @@ When Lite is selected, its requirements (`reasoning.context=all_turns` and
 not accept `max_output_tokens`, `temperature`, or `top_p`; the proxy advertises
 them in `unsupported_parameters` and removes them before forwarding, including
 `temperature: 0`. Native OpenAI providers receive these fields unchanged.
+When ChatGPT cannot enforce a requested token limit, the response includes
+`x-aisub2api-output-limit: not-enforced`. Use an enforcing upstream for hard limits.
+An explicit request for parallel tools on a lane that disables them returns 400.
 
 If a zstd-compressed ChatGPT HTTP request receives exactly
 `400 {"detail":"Bad Request"}`, the proxy retries the same JSON once without
@@ -305,6 +309,16 @@ Persistent preset to `disabled` for the wire request. The client runs the task l
 Service tiers are sent only when requested or configured; an explicit `flex`
 tier is retained even when the catalog omits it. Flex capacity failures return
 503 with `x-should-retry: false` before streaming begins.
+
+A generation shares `providers.<id>.runtime.retry.max_attempts` across HTTP and
+WebSocket submissions, stale-parent recovery, authentication and compression
+fallback. `x-should-retry: false` prevents replay. HTTP 408, 409, 500, 502 and
+504 require affirmative retry advice. An exhausted retry budget keeps the
+current login intact. When request observability is enabled, `upstream_attempts`
+records the actual attempt count. A reload that changes the configuration
+generation while a request waits for capacity returns 503 before dispatch.
+
+Use the final upstream URL. Generation requests do not follow redirects. Streaming and HTTP failures share replay rules. In particular, a generic server error before the first output does not authorize another generation. Credentials are checked at binding and dispatch. If they change in between, the request fails before submission.
 
 Responses failures retain server retry advice and request IDs. HTTP retry delays
 over five seconds are returned to the caller. Unknown incomplete-response reasons
@@ -375,15 +389,29 @@ Values identify their source as `default`, `override`, or `provider`; `Auto
 are shared by every alias pointing to the same provider/model, including native
 Responses requests.
 
-Disconnecting the last streaming consumer closes the upstream read immediately;
-other consumers of a shared request can continue. ChatGPT clients retain only the
+Each generation has its own upstream execution, deadline and cancellation.
+Identical simultaneous requests can now consume separate upstream quota.
+The proxy preserves long histories and tool results within configured resource
+limits. Ultra selects a catalog-based effort. The client controls delegation.
+
+WebSocket connection pooling is independent of history reuse. The default
+`trusted_session_continuation = false` sends full histories. Enable it only for
+a single trusted caller that owns the session IDs. Edited history, missing
+items, uncertain identity or a different connection require full input.
+Only a validated response successfully handed to the HTTP layer can seed
+continuation. The connection pool can reuse a socket even if a response has
+unrepresentable attributes. Check `continuation_cache_outcome` for the actual decision. Server-side enqueue does not confirm the client read the bytes.
+A prompt cache key alone cannot authorize continuation. The proxy does not
+replay an ambiguous generation after an upload or first-event timeout.
+
+ChatGPT clients retain only the
 upstream `__oailb` routing cookie on known HTTPS/WSS ChatGPT hosts, shared between
 the provider's HTTP and WebSocket transports. WebSocket connections and
 continuations are isolated by credential ownership and routing configuration. Model caches are
 invalidated when their provider or authentication scope changes. The proxy refreshes
 GPT-6 series entries from v2 capability caches and the GPT-6.3 Astra entry from
 v3 caches to pick up the expanded window.
-With `transport = "auto"`, transient WebSocket failures switch the provider to
+With `transport = "auto"`, eligible WebSocket handshake failures switch the provider to
 HTTP/SSE for five minutes or a longer upstream `Retry-After`. The next request
 after that delay opens a fresh WebSocket with full input. An HTTP 426 upgrade
 rejection keeps the provider on SSE until reload. Size limits apply per request.
@@ -446,6 +474,9 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Hello"}],
 )
 print(response.choices[0].message.content)
+
+result = client.responses.create(model="chatgpt/gpt-6-astra", input="Hello")
+print(result.output_text)
 ```
 
 JavaScript SDK:
@@ -514,10 +545,9 @@ All admin endpoints require `Authorization: Bearer <admin_token>`. Falls back to
 
 ## Features
 
-- **Subscription-to-API**: Exposes ChatGPT/Codex and GitHub Copilot subscriptions through compatible local APIs
+- **Subscription-to-API**: Exposes ChatGPT/Codex subscriptions through compatible local APIs
 - **Agent Protocol Compatibility**: Handles Anthropic Messages, OpenAI Chat Completions/Responses, tools, thinking, and streaming semantics
-- **Multi-Provider**: OpenAI, Anthropic, GitHub Copilot, ChatGPT, OpenRouter, Google, and custom compatible APIs
-- **Copilot Integration**: Full GitHub OAuth auth, VS Code impersonation, premium request optimization
+- **Multi-Provider**: OpenAI, Anthropic, ChatGPT, OpenRouter, Google, and custom compatible APIs
 - **Auto Model Discovery**: Fetches available models when adding a provider, interactive default model selection
 - **TUI Config Interface**: Built-in terminal UI with keyboard navigation for config and provider management
 - **Rate Limiting**: Per-API-key rate limiting using token bucket algorithm

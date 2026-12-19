@@ -167,8 +167,8 @@ async fn new_codex_models_use_default_lanes_and_catalog_tiers() {
     for (model, expected_lite, expected_effort) in [
         ("gpt-6-sol", true, "max"),
         ("gpt-6-luna", true, "max"),
-        ("gpt-6.1-sol", false, "max"),
-        ("gpt-6.1-terra", true, "max"),
+        ("gpt-6.1-sol", false, "xhigh"),
+        ("gpt-6.1-terra", true, "xhigh"),
         ("gpt-6.2-sol", false, "xhigh"),
         ("gpt-6.2-astra", false, "xhigh"),
         ("gpt-6.3-astra", false, "xhigh"),

@@ -2,30 +2,26 @@
 
 pub mod account;
 pub mod anthropic;
-mod chat_completions;
 pub mod chatgpt;
-pub mod copilot;
 pub mod http;
 pub mod openai;
 mod openai_compat;
-pub mod provider;
+pub use aisub2api_engine::provider;
 pub mod raw_log;
-mod reasoning_markers;
+pub(crate) use aisub2api_protocol::reasoning_markers;
+mod native_chat;
 pub(crate) mod responses;
 mod sse;
-mod tool_args;
-mod tool_choice;
+pub(crate) use aisub2api_protocol::tool_choice;
 
 pub use http::{apply_extra_ca_certs, fmt_err_chain, fmt_reqwest_err};
 pub use openai_compat::{OpenAiRequestLogInfo, openai_request_log_info};
-pub use provider::{
-    NativeProviderEvent, NativeResponsesRequest, NativeResponsesResponse, Provider, ProviderError,
-    ProviderEvent,
-};
+pub use provider::{Provider, ProviderError, ProviderEvent};
 pub use raw_log::{
     RawLogOptions, log_raw_api_payload, log_raw_api_payload_str, log_raw_sse_event,
     log_raw_sse_frame, log_raw_sse_named_event,
 };
+pub use responses::native_error as native_responses_error;
 pub use responses::native_failure_metadata as native_responses_failure_metadata;
 
 use std::sync::Arc;
@@ -41,11 +37,11 @@ pub async fn create_provider(
     config: &ProviderConfig,
     settings: &Settings,
 ) -> Result<Arc<dyn Provider>, ProviderError> {
-    let pt = config
-        .provider_type
-        .clone()
-        .unwrap_or_else(|| ProviderType::parse(provider_id));
-
+    let pt = config.resolve_type(provider_id);
+    for name in [provider_id, pt.as_str()] {
+        ProviderType::check_supported(name)
+            .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
+    }
     let raw_log = RawLogOptions::from_settings(settings);
 
     match pt {
@@ -75,6 +71,7 @@ pub async fn create_provider(
                 &settings.http.extra_ca_certs,
                 ResponsePayloadLimits::from_settings(settings),
             )?
+            .with_request_policy(UpstreamRequestPolicy::from_runtime_config(&config.runtime))
             .with_raw_log(raw_log),
         )),
         ProviderType::CustomAnthropic(_) => Ok(Arc::new(
@@ -88,10 +85,8 @@ pub async fn create_provider(
                 &settings.http.extra_ca_certs,
                 ResponsePayloadLimits::from_settings(settings),
             )?
+            .with_request_policy(UpstreamRequestPolicy::from_runtime_config(&config.runtime))
             .with_raw_log(raw_log),
-        )),
-        ProviderType::Copilot => Ok(Arc::new(
-            copilot::CopilotProvider::new(provider_id, config, settings).await?,
         )),
         ProviderType::ChatGPT => Ok(Arc::new(
             chatgpt::ChatGptProvider::new(provider_id, config, settings).await?,
@@ -109,6 +104,7 @@ pub async fn create_provider(
                 config.runtime.clone(),
                 ResponsePayloadLimits::from_settings(settings),
             )?
+            .chat_compatible()
             .with_raw_log(raw_log),
         )),
     }

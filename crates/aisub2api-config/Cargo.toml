@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aisub2api-core = { path = "../aisub2api-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"

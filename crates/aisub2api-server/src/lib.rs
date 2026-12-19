@@ -4,7 +4,7 @@ pub mod app;
 mod downstream;
 pub mod logging;
 pub mod middleware;
-mod non_stream;
+use aisub2api_protocol::aggregate as non_stream;
 mod openai;
 pub mod persistence;
 pub mod routes;

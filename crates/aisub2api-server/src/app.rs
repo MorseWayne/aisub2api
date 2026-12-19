@@ -6,9 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aisub2api_config::Settings;
 use aisub2api_config::settings::LimitsConfig;
 use aisub2api_core::ModelInfo;
-use aisub2api_providers::provider::{
-    Provider, ProviderError, ProviderEvent, UpstreamErrorMetadata,
-};
+use aisub2api_providers::provider::{Provider, UpstreamErrorMetadata};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, TryAcquireError};
@@ -56,6 +54,7 @@ pub struct RequestObservabilityEvent {
     pub stream_duration_ms: u64,
     pub first_event_ms: Option<u64>,
     pub first_content_ms: Option<u64>,
+    pub upstream_attempts: Option<u64>,
     pub upstream_submitted_body_bytes: Option<u64>,
     pub last_event_gap_ms: u64,
     pub max_event_gap_ms: u64,
@@ -719,7 +718,6 @@ mod tests {
                 base_url: "http://127.0.0.1:9".to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::OpenAI),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -909,6 +907,7 @@ mod tests {
                     stream_duration_ms: 70,
                     first_event_ms: Some(30),
                     first_content_ms: Some(40),
+                    upstream_attempts: Some(1),
                     upstream_submitted_body_bytes: Some(98),
                     last_event_gap_ms: 5,
                     max_event_gap_ms: 15,
@@ -971,6 +970,7 @@ mod tests {
                     stream_duration_ms: 0,
                     first_event_ms: None,
                     first_content_ms: None,
+                    upstream_attempts: Some(1),
                     upstream_submitted_body_bytes: None,
                     last_event_gap_ms: 0,
                     max_event_gap_ms: 0,
@@ -1342,7 +1342,6 @@ mod tests {
                 base_url: String::new(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::Anthropic),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -1378,6 +1377,7 @@ mod tests {
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
+    pub(crate) generation: Arc<AtomicU64>,
     pub(crate) config_io: Arc<Mutex<()>>,
     pub(crate) startup: aisub2api_config::settings::StartupSettings,
     pub(crate) log_filter: Option<crate::logging::LogFilter>,
@@ -1389,9 +1389,6 @@ pub struct AppState {
     pub rate_limit_runtime: Arc<RateLimitRuntime>,
     pub metrics: Arc<Metrics>,
     pub provider_health: Arc<Mutex<HashMap<String, ProviderHealth>>>,
-    /// Inflight request deduplication: maps request hash → broadcast sender.
-    /// Multiple identical concurrent requests share one upstream call.
-    pub inflight: Arc<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<InflightEvent>>>>,
 }
 
 /// A concurrency gate with a bounded waiter queue.
@@ -1453,25 +1450,6 @@ impl ConcurrencyLimiter {
     }
 }
 
-/// A typed inflight failure that preserves protocol-aware HTTP mapping for
-/// non-stream followers while exposing a safe message to streaming clients.
-#[derive(Debug, Clone)]
-pub struct InflightFailure {
-    pub error: ProviderError,
-    pub message: String,
-}
-
-/// An event in the inflight broadcast channel.
-#[derive(Debug, Clone)]
-pub enum InflightEvent {
-    /// A successful SSE event from the provider stream.
-    Event(ProviderEvent),
-    /// The stream completed (no more events).
-    Done,
-    /// An error occurred during streaming.
-    Error(InflightFailure),
-}
-
 #[cfg(test)]
 #[path = "app/model_cache_tests.rs"]
 mod model_cache_tests;
@@ -1495,6 +1473,7 @@ pub struct ModelCacheStatus {
 }
 
 struct ModelCacheEntry {
+    fallback: bool,
     models: Vec<aisub2api_core::ModelInfo>,
     cached_at: Instant,
     provider: Option<Arc<dyn Provider>>,
@@ -1508,6 +1487,7 @@ impl ModelCacheEntry {
         identity: Option<String>,
     ) -> Self {
         Self {
+            fallback: provider.as_ref().is_some_and(|p| p.catalog_is_fallback()),
             models,
             cached_at: Instant::now(),
             provider,
@@ -1518,6 +1498,7 @@ impl ModelCacheEntry {
     #[cfg(test)]
     fn with_timestamp(models: Vec<aisub2api_core::ModelInfo>, cached_at: Instant) -> Self {
         Self {
+            fallback: false,
             models,
             cached_at,
             provider: None,
@@ -1537,8 +1518,15 @@ impl ModelCacheEntry {
         }
     }
 
+    fn ttl(&self, ttl: Duration) -> Duration {
+        if self.fallback {
+            ttl.min(Duration::from_secs(60))
+        } else {
+            ttl
+        }
+    }
     fn is_fresh_at(&self, now: Instant, ttl: Duration) -> bool {
-        self.age_at(now) < ttl
+        self.age_at(now) < self.ttl(ttl)
     }
 
     fn age_at(&self, now: Instant) -> Duration {
@@ -1707,6 +1695,7 @@ impl ProviderRegistry {
                     };
                 };
 
+                let ttl = entry.ttl(ttl);
                 let age = entry.age_at(now);
                 let fresh = entry.is_fresh_at(now, ttl);
                 ModelCacheStatus {
@@ -1763,6 +1752,7 @@ impl AppState {
             log_filter: None,
             config_io: Arc::new(Mutex::new(())),
             settings: Arc::new(RwLock::new(settings)),
+            generation: Arc::new(AtomicU64::new(0)),
             provider_registry: Arc::new(RwLock::new(ProviderRegistry::with_model_cache_ttl(
                 model_cache_ttl_from_limits(&limits),
             ))),
@@ -1779,7 +1769,6 @@ impl AppState {
             })),
             metrics: Arc::new(Metrics::new(store)),
             provider_health: Arc::new(Mutex::new(HashMap::new())),
-            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1810,6 +1799,7 @@ impl AppState {
         self.provider_health.lock().await.clear();
         self.apply_limits(&limits).await;
         *current = settings;
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

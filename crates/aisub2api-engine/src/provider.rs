@@ -1,145 +1,12 @@
-use aisub2api_core::{MessagesRequest, ModelInfo, SseEvent};
+use crate::{Endpoints, ExecutionPlan};
+use aisub2api_core::ModelInfo;
+pub use aisub2api_protocol::{Frame as ProviderEvent, ProviderUsageMetadata, serialized_json_size};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use reqwest::header::HeaderMap;
+use http::HeaderMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
-use std::io::{self, Write};
-use std::mem::size_of;
 use std::sync::Arc;
 use thiserror::Error;
-
-/// A provider response event with a protocol-neutral normalized view and an
-/// optional lossless source-protocol view.
-///
-/// Normalized events are Anthropic Messages events today because they are the
-/// common denominator consumed by all existing downstream adapters. Native
-/// events preserve richer upstream semantics so a matching downstream can
-/// encode them without a lossy round trip through that common denominator.
-#[derive(Debug, Clone)]
-pub struct ProviderEvent {
-    normalized: Vec<SseEvent>,
-    native: Option<NativeProviderEvent>,
-}
-
-#[derive(Debug, Clone)]
-pub enum NativeProviderEvent {
-    OpenAiResponses(SseEvent),
-}
-
-impl ProviderEvent {
-    pub fn normalized(events: Vec<SseEvent>) -> Self {
-        Self {
-            normalized: events,
-            native: None,
-        }
-    }
-
-    pub fn openai_responses(native: SseEvent, normalized: Vec<SseEvent>) -> Self {
-        Self {
-            normalized,
-            native: Some(NativeProviderEvent::OpenAiResponses(native)),
-        }
-    }
-
-    pub fn normalized_events(&self) -> &[SseEvent] {
-        &self.normalized
-    }
-
-    pub fn into_normalized_events(self) -> Vec<SseEvent> {
-        self.normalized
-    }
-
-    pub fn native_event(&self) -> Option<&NativeProviderEvent> {
-        self.native.as_ref()
-    }
-
-    pub fn into_parts(self) -> (Vec<SseEvent>, Option<NativeProviderEvent>) {
-        (self.normalized, self.native)
-    }
-
-    /// Estimate the logical bytes retained by this owned event without
-    /// allocating a second serialized payload.
-    pub fn retained_size_bytes(&self) -> Option<u64> {
-        let mut size = u64::try_from(size_of::<Self>()).ok()?;
-        for event in &self.normalized {
-            size = size.checked_add(sse_event_retained_size(event)?)?;
-        }
-        if let Some(NativeProviderEvent::OpenAiResponses(event)) = &self.native {
-            size = size.checked_add(sse_event_retained_size(event)?)?;
-        }
-        Some(size)
-    }
-}
-
-fn sse_event_retained_size(event: &SseEvent) -> Option<u64> {
-    let fixed = u64::try_from(size_of::<SseEvent>()).ok()?;
-    let event_name = u64::try_from(event.event.len()).ok()?;
-    fixed
-        .checked_add(event_name)?
-        .checked_add(serialized_json_size(&event.data)?)
-}
-
-pub fn serialized_json_size(value: &Value) -> Option<u64> {
-    let mut writer = CountingWriter::default();
-    serde_json::to_writer(&mut writer, value).ok()?;
-    Some(writer.bytes)
-}
-
-#[derive(Default)]
-struct CountingWriter {
-    bytes: u64,
-}
-
-impl Write for CountingWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let length = u64::try_from(buffer.len()).map_err(|_| io::Error::other("size overflow"))?;
-        self.bytes = self
-            .bytes
-            .checked_add(length)
-            .ok_or_else(|| io::Error::other("size overflow"))?;
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl From<SseEvent> for ProviderEvent {
-    fn from(event: SseEvent) -> Self {
-        Self::normalized(vec![event])
-    }
-}
-
-#[cfg(test)]
-mod provider_event_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn retained_size_counts_normalized_and_native_payloads() {
-        let normalized = SseEvent {
-            event: "message_delta".to_string(),
-            data: json!({"delta": {"text": "hello"}}),
-        };
-        let normalized_only = ProviderEvent::normalized(vec![normalized.clone()]);
-        let with_native = ProviderEvent::openai_responses(
-            SseEvent {
-                event: "response.output_text.delta".to_string(),
-                data: json!({"delta": "hello"}),
-            },
-            vec![normalized],
-        );
-
-        assert!(normalized_only.retained_size_bytes().unwrap() > 0);
-        assert!(
-            with_native.retained_size_bytes().unwrap()
-                > normalized_only.retained_size_bytes().unwrap()
-        );
-    }
-}
-
 #[derive(Debug, Clone, Error)]
 pub enum ProviderError {
     #[error("authentication failed: {0}")]
@@ -316,16 +183,6 @@ pub enum RateLimitSource {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderUsageMetadata {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub reasoning_output_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStreamMetadata {
     #[serde(default)]
     pub usage: Option<ProviderUsageMetadata>,
@@ -392,14 +249,6 @@ pub struct ProviderRequestMetadata {
 pub struct ProviderRequestObserverEvent {
     pub event: ProviderRequestObserverEventKind,
     #[serde(default)]
-    pub prompt_too_long_retries: u64,
-    #[serde(default)]
-    pub original_body_bytes: u64,
-    #[serde(default)]
-    pub shrunk_body_bytes: u64,
-    #[serde(default)]
-    pub dropped_items: u64,
-    #[serde(default)]
     pub stream_metadata: Option<ProviderStreamMetadata>,
     #[serde(default)]
     pub request_metadata: Option<ProviderRequestMetadata>,
@@ -409,79 +258,62 @@ pub struct ProviderRequestObserverEvent {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderRequestObserverEventKind {
     #[default]
-    PromptTooLongRetry,
-    PromptTooLongRetryExhausted,
-    PromptTooLongRetryUnshrinkable,
     StreamMetadata,
     RequestMetadata,
 }
 
 pub type ProviderRequestObserver = Arc<dyn Fn(ProviderRequestObserverEvent) + Send + Sync>;
 
-/// A validated, stateless OpenAI Responses request whose item ordering and
-/// provider-native fields must be preserved.
-#[derive(Debug, Clone)]
-pub struct NativeResponsesRequest {
-    pub body: Value,
-    /// A server-filtered set of Codex protocol headers. Authentication and
-    /// provider-owned routing headers are never included here.
-    pub headers: HeaderMap,
-}
+pub type EventStream = BoxStream<'static, Result<ProviderEvent, ProviderError>>;
 
-/// An upstream Responses stream together with the response headers that are
-/// safe candidates for downstream projection.
-pub struct NativeResponsesResponse {
+pub struct UpstreamResponse {
     pub headers: HeaderMap,
-    pub stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
+    pub stream: EventStream,
 }
-
-/// Trait implemented by upstream provider adapters.
-#[allow(
-    clippy::double_must_use,
-    reason = "async_trait adds must_use to methods that return already-must-use boxed futures"
-)]
+impl From<EventStream> for UpstreamResponse {
+    fn from(stream: EventStream) -> Self {
+        Self {
+            headers: HeaderMap::new(),
+            stream,
+        }
+    }
+}
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// Provider identifier (e.g., "openai", "anthropic").
     fn id(&self) -> &str;
-
-    /// Send a chat request and return a stream of normalized provider events.
-    async fn chat(
-        &self,
-        request: MessagesRequest,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError>;
-
-    async fn chat_with_observer(
-        &self,
-        request: MessagesRequest,
-        _observer: Option<ProviderRequestObserver>,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        self.chat(request).await
+    /// Synchronize credentials before selecting capabilities. The revision
+    /// pins a binding even when the catalog owner survives a token rotation.
+    async fn credential_revision(&self) -> Result<Option<u64>, ProviderError> {
+        Ok(None)
     }
-
-    /// Carry client Messages protocol headers separately from the JSON body.
-    /// Adapters translating to another protocol keep their existing behavior.
-    async fn chat_with_headers(
+    fn request_policy(&self) -> crate::retry::UpstreamRequestPolicy {
+        Default::default()
+    }
+    /// Finish model-specific request options before the final capability
+    /// check. Transport implementations may encode, but never select effort.
+    fn plan_options(
         &self,
-        request: MessagesRequest,
-        _headers: HeaderMap,
+        _payload: &mut aisub2api_protocol::Inbound,
+        _upstream: aisub2api_protocol::Protocol,
+        _model: Option<&ModelInfo>,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn responses_policy(&self, _model: &str) -> Option<crate::capability::ResponsesPolicy> {
+        None
+    }
+    async fn endpoints(&self, _model: &str) -> Endpoints {
+        Endpoints::messages()
+    }
+    async fn send(
+        &self,
+        plan: ExecutionPlan,
         observer: Option<ProviderRequestObserver>,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        self.chat_with_observer(request, observer).await
+    ) -> Result<UpstreamResponse, ProviderError>;
+    /// Fallback discovery has a shorter lifetime than an account-backed snapshot.
+    fn catalog_is_fallback(&self) -> bool {
+        false
     }
-
-    /// Send an already-canonical OpenAI Responses request without translating
-    /// its input items through the Anthropic Messages representation.
-    async fn responses(
-        &self,
-        _request: NativeResponsesRequest,
-        _observer: Option<ProviderRequestObserver>,
-    ) -> Result<NativeResponsesResponse, ProviderError> {
-        Err(ProviderError::InvalidRequest(
-            "selected provider does not support native Responses requests".to_string(),
-        ))
-    }
-
     /// List available models from this provider.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;
 

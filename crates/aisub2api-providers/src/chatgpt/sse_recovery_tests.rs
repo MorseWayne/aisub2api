@@ -36,12 +36,13 @@ async fn reviewed_multi_model_config_preserves_lane_and_parallel_contracts() {
                 .is_enabled(),
             lite
         );
-        let mut request: aisub2api_core::MessagesRequest = serde_json::from_value(json!({
-            "model": model, "max_tokens": 512,
-            "messages": [{"role": "user", "content": "Read both independent values."}],
-            "tools": [{"name": "Read", "input_schema": {"type": "object", "properties": {}}}]
-        }))
-        .unwrap();
+        let mut request: aisub2api_protocol::messages::MessagesRequest =
+            serde_json::from_value(json!({
+                "model": model, "max_tokens": 512,
+                "messages": [{"role": "user", "content": "Read both independent values."}],
+                "tools": [{"name": "Read", "input_schema": {"type": "object", "properties": {}}}]
+            }))
+            .unwrap();
         let context = crate::chatgpt::responses::CodexRequestContext {
             responses_lite: lite,
             supports_parallel_tool_calls: provider.supports_parallel_tool_calls(model),
@@ -221,8 +222,9 @@ async fn provider(fixture: &Fixture, attempts: usize) -> ChatGptProvider {
     provider
 }
 
-fn prepared() -> ChatGptPreparedRequest {
+fn prepared(provider: &ChatGptProvider) -> ChatGptPreparedRequest {
     ChatGptPreparedRequest {
+        attempts: crate::http::UpstreamRetryBudget::new(provider.request_policy),
         body: json!({"model":"gpt-6-astra","stream":true,"reasoning":{"effort":"low"},"parallel_tool_calls":true,"tools":[],"input":[]}),
         responses_correlation: Default::default(),
         marker_mode: aisub2api_config::settings::ReasoningMarkerMode::Strict,
@@ -250,7 +252,7 @@ fn token() -> ChatGptToken {
 async fn collect(provider: &ChatGptProvider) -> Result<Vec<ProviderEvent>, ProviderError> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(3),
-        chat_via_sse(provider, prepared(), token()),
+        chat_via_sse(provider, prepared(provider), token()),
     )
     .await
     .unwrap()?;
@@ -306,7 +308,7 @@ async fn compressed_native_request_retries_identical_json_without_encoding() {
         .with_writer(logs.clone())
         .finish();
     let response = provider
-        .send_responses_request_with_prompt_too_long_retry_and_headers(
+        .send_responses_http(
             &mut body,
             &token(),
             ChatGptSseRequestContext {
@@ -373,8 +375,7 @@ async fn compressed_messages_request_recovers_before_output() {
     assert!(
         events
             .iter()
-            .flat_map(ProviderEvent::normalized_events)
-            .any(|e| e.event == "message_stop")
+            .any(|e| e.event().event == "response.completed")
     );
     let requests = fixture.requests.lock().await;
     assert_eq!(requests.len(), 2);
@@ -464,9 +465,10 @@ async fn recovers_both_overload_envelopes_without_leaking_losing_attempts() {
             overload(kind),
         ]), success()]).await;
         let events = collect(&provider(&fixture, 2).await).await.unwrap();
+        let mut projection = aisub2api_protocol::responses::ResponsesStreamConverter::new();
         let normalized: Vec<_> = events
             .iter()
-            .flat_map(ProviderEvent::normalized_events)
+            .flat_map(|e| projection.process_event(&e.event().data))
             .collect();
         assert_eq!(
             normalized
@@ -490,9 +492,8 @@ async fn recovers_both_overload_envelopes_without_leaking_losing_attempts() {
             .map(|e| e.data["content_block"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["probe_alpha", "probe_beta"]);
-        assert!(events.iter().all(|event| match event.native_event() {
-            Some(NativeProviderEvent::OpenAiResponses(event)) =>
-                !event.data.to_string().contains("resp-loser"),
+        assert!(events.iter().all(|event| match event.response() {
+            Some(event) => !event.data.to_string().contains("resp-loser"),
             None => true,
         }));
         let requests = fixture.requests.lock().await;
@@ -519,7 +520,7 @@ async fn auto_websocket_fallback_recovers_sse_overload_and_keeps_sse_selected() 
         for expected_sse_requests in [2, 3] {
             let events = tokio::time::timeout(Duration::from_secs(3), async {
                 provider
-                    .chat_prepared_with_token(prepared(), token())
+                    .chat_prepared_with_token(prepared(&provider), token())
                     .await
                     .unwrap()
                     .collect::<Vec<_>>()
@@ -528,9 +529,10 @@ async fn auto_websocket_fallback_recovers_sse_overload_and_keeps_sse_selected() 
             .await
             .unwrap();
             assert!(events.iter().all(Result::is_ok));
+            let mut projection = aisub2api_protocol::responses::ResponsesStreamConverter::new();
             let normalized: Vec<_> = events
                 .iter()
-                .flat_map(|event| event.as_ref().unwrap().normalized_events())
+                .flat_map(|event| projection.process_event(&event.as_ref().unwrap().event().data))
                 .collect();
             for terminal in ["message_start", "message_stop"] {
                 assert_eq!(
@@ -544,9 +546,8 @@ async fn auto_websocket_fallback_recovers_sse_overload_and_keeps_sse_selected() 
             assert!(
                 events
                     .iter()
-                    .all(|event| match event.as_ref().unwrap().native_event() {
-                        Some(NativeProviderEvent::OpenAiResponses(event)) =>
-                            !event.data.to_string().contains("resp-loser"),
+                    .all(|event| match event.as_ref().unwrap().response() {
+                        Some(event) => !event.data.to_string().contains("resp-loser"),
                         None => true,
                     })
             );
@@ -633,6 +634,23 @@ async fn does_not_retry_policy_errors_or_disabled_transient_retries() {
 }
 
 #[tokio::test]
+async fn explicit_no_retry_on_either_envelope_stops_startup_replay() {
+    for header in [true, false] {
+        let mut error = overload("error");
+        if !header {
+            error["error"]["headers"] = json!({"x-should-retry":"false"});
+        }
+        let mut rejection = sse(vec![created("r"), error]);
+        if header {
+            rejection.headers = "x-should-retry: false\r\n";
+        }
+        let fixture = fixture(vec![rejection, success()]).await;
+        assert!(collect(&provider(&fixture, 3).await).await.is_err());
+        assert_eq!(fixture.requests.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn preserves_long_retry_after_without_retrying_early() {
     let mut rejection = sse(vec![created("resp-first"), overload("error")]);
     rejection.headers = "Retry-After: 9\r\n";
@@ -690,13 +708,10 @@ async fn bounded_staging_commits_instead_of_discarding_events() {
 
 #[tokio::test]
 async fn staging_deadline_releases_initialization_without_waiting_for_output() {
-    let initial = ProviderEvent::openai_responses(
-        aisub2api_core::SseEvent {
-            event: "response.created".into(),
-            data: created("resp-first"),
-        },
-        vec![],
-    );
+    let initial = ProviderEvent::Responses(aisub2api_protocol::SseEvent {
+        event: "response.created".into(),
+        data: created("resp-first"),
+    });
     let stream = futures::stream::iter(vec![Ok(initial)])
         .chain(futures::stream::pending())
         .boxed();
@@ -709,7 +724,7 @@ async fn staging_deadline_releases_initialization_without_waiting_for_output() {
     .unwrap();
     let event = stream.next().await.unwrap().unwrap();
     assert!(
-        matches!(event.native_event(), Some(NativeProviderEvent::OpenAiResponses(event)) if event.data["response"]["id"] == "resp-first")
+        matches!(event.response(), Some(event) if event.data["response"]["id"] == "resp-first")
     );
 }
 

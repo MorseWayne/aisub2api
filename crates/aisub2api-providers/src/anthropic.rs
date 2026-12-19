@@ -5,26 +5,29 @@
 use std::time::Duration;
 
 use aisub2api_core::*;
+use aisub2api_protocol::SseEvent;
 use async_trait::async_trait;
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use reqwest::Client;
 use serde_json::Value;
 use tracing::debug;
 
 use crate::http::{
     ResponsePayloadLimits, apply_extra_ca_certs, fmt_reqwest_err, map_upstream_response,
-    read_upstream_response_text, send_upstream_request,
+    read_upstream_response_text,
 };
 use crate::provider::{Provider, ProviderError, ProviderEvent, ProviderRequestObserver};
 use crate::sse::stream_anthropic_response;
 #[cfg(test)]
 use crate::sse::{SseDecoder, parse_anthropic_sse_frame};
 use crate::tool_choice::normalize_for_anthropic_messages;
+use aisub2api_engine::{ExecutionPlan, provider::UpstreamResponse};
+use aisub2api_protocol::Inbound;
 
 pub struct AnthropicProvider {
     id: String,
     client: Client,
+    request_policy: crate::http::UpstreamRequestPolicy,
     base_url: String,
     payload_limits: ResponsePayloadLimits,
     raw_log: crate::raw_log::RawLogOptions,
@@ -42,7 +45,7 @@ impl AnthropicProvider {
         extra_ca_certs: &[String],
         payload_limits: ResponsePayloadLimits,
     ) -> Result<Self, ProviderError> {
-        let mut builder = Client::builder()
+        let mut builder = crate::http::upstream_client()
             .connect_timeout(Duration::from_secs(connect_timeout))
             .read_timeout(Duration::from_secs(read_timeout))
             .default_headers({
@@ -76,12 +79,17 @@ impl AnthropicProvider {
         Ok(Self {
             id: id.to_string(),
             client,
+            request_policy: Default::default(),
             base_url: base_url.trim_end_matches('/').to_string(),
             payload_limits,
             raw_log: crate::raw_log::RawLogOptions::default(),
         })
     }
 
+    pub fn with_request_policy(mut self, policy: crate::http::UpstreamRequestPolicy) -> Self {
+        self.request_policy = policy;
+        self
+    }
     pub fn with_raw_log(mut self, raw_log: crate::raw_log::RawLogOptions) -> Self {
         self.raw_log = raw_log;
         self
@@ -90,34 +98,42 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl Provider for AnthropicProvider {
+    fn request_policy(&self) -> crate::http::UpstreamRequestPolicy {
+        self.request_policy
+    }
     fn id(&self) -> &str {
         &self.id
     }
 
-    async fn chat(
+    async fn send(
         &self,
-        request: MessagesRequest,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        self.chat_with_headers(request, reqwest::header::HeaderMap::new(), None)
-            .await
-    }
-
-    async fn chat_with_headers(
-        &self,
-        request: MessagesRequest,
-        headers: reqwest::header::HeaderMap,
+        plan: ExecutionPlan,
         _observer: Option<ProviderRequestObserver>,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
+    ) -> Result<UpstreamResponse, ProviderError> {
+        let Inbound::Messages(request, raw) = plan.payload else {
+            return Err(ProviderError::InvalidRequest(
+                "expected a Messages request".into(),
+            ));
+        };
+        let request = *request;
+        let headers = plan.headers;
         let url = format!("{}/v1/messages", self.base_url);
 
-        // Serialize request and inject cache_control for prompt caching
         let mut request = request;
-        request.lift_instructions_for_messages_api();
-        sanitize_anthropic_history(&mut request);
-        normalize_for_anthropic_messages(&mut request);
-        let mut body = serde_json::to_value(&request)
-            .map_err(|e| ProviderError::Network(format!("failed to serialize request: {e}")))?;
-        inject_cache_control(&mut body);
+        // Only translated requests need an Anthropic projection. The native
+        // path retains the original blocks, extra attributes and explicit TTLs.
+        let mut body = if let Some(mut raw) = raw {
+            raw["model"] = Value::String(request.model.clone());
+            raw
+        } else {
+            request.lift_instructions_for_messages_api();
+            normalize_for_anthropic_messages(&mut request);
+            serde_json::to_value(&request)
+                .map_err(|e| ProviderError::Network(format!("failed to serialize request: {e}")))?
+        };
+        if count_existing_cache_controls(&body) == 0 && body.get("cache_control").is_none() {
+            inject_cache_control(&mut body);
+        }
 
         debug!("Anthropic request to {url}");
         if self.raw_log.raw_api_payloads {
@@ -132,7 +148,7 @@ impl Provider for AnthropicProvider {
                 upstream_request = upstream_request.header(name, value.clone());
             }
         }
-        let response = send_upstream_request(upstream_request).await?;
+        let response = crate::http::send_generation(upstream_request, plan.budget).await?;
 
         if !response.status().is_success() {
             return Err(map_upstream_response(response).await);
@@ -141,7 +157,7 @@ impl Provider for AnthropicProvider {
         if request.stream {
             let raw_sse_events = self.raw_log.raw_sse_events;
             let provider_id = self.id.clone();
-            Ok(Box::pin(
+            let stream: crate::provider::EventStream = Box::pin(
                 stream_anthropic_response(response, self.payload_limits.max_sse_frame_bytes).map(
                     move |event| {
                         if raw_sse_events && let Ok(sse) = &event {
@@ -156,18 +172,23 @@ impl Provider for AnthropicProvider {
                         event.map(ProviderEvent::from)
                     },
                 ),
-            ))
+            );
+            Ok(stream.into())
         } else {
             let body =
                 read_upstream_response_text(response, self.payload_limits.max_response_body_bytes)
                     .await?;
-            let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let data = aisub2api_protocol::messages::document(&body)
+                .map_err(|e| ProviderError::Network(e.into()))?;
             let event = SseEvent {
                 event: "message".to_string(),
                 data,
             };
             let stream = futures::stream::iter(vec![Ok(event)]);
-            Ok(Box::pin(stream.map(|event| event.map(ProviderEvent::from))))
+            Ok(UpstreamResponse {
+                headers: Default::default(),
+                stream: Box::pin(stream.map(|event| event.map(ProviderEvent::from))),
+            })
         }
     }
 
@@ -237,55 +258,6 @@ fn anthropic_model(model_id: &str, thinking: CapabilityState) -> ModelInfo {
             ],
             ..Default::default()
         },
-    }
-}
-
-fn sanitize_anthropic_history(request: &mut MessagesRequest) {
-    let mut messages = Vec::with_capacity(request.messages.len());
-
-    for mut message in request.messages.drain(..) {
-        if sanitize_message(&mut message) {
-            messages.push(message);
-        }
-    }
-
-    request.messages = messages;
-}
-
-fn sanitize_message(message: &mut Message) -> bool {
-    match &mut message.content {
-        MessageContent::Text(text) => {
-            trim_text(text);
-            !text.is_empty()
-        }
-        MessageContent::Blocks(blocks) => {
-            blocks.retain_mut(keep_content_block);
-            !blocks.is_empty()
-        }
-    }
-}
-
-fn keep_content_block(block: &mut Content) -> bool {
-    match block {
-        Content::Text { text } => {
-            trim_text(text);
-            !text.is_empty()
-        }
-        Content::Thinking {
-            thinking,
-            signature,
-        } => !thinking.trim().is_empty() && signature.as_ref().is_some_and(|s| !s.is_empty()),
-        Content::ToolUse { .. }
-        | Content::ToolResult { .. }
-        | Content::ServerToolUse { .. }
-        | Content::WebSearchToolResult { .. }
-        | Content::Unknown(_) => true,
-    }
-}
-
-fn trim_text(text: &mut String) {
-    if text.chars().last().is_some_and(char::is_whitespace) {
-        text.truncate(text.trim_end().len());
     }
 }
 
@@ -412,6 +384,7 @@ fn count_existing_cache_controls(body: &Value) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisub2api_protocol::messages::*;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -452,7 +425,7 @@ mod tests {
                 let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
                 let (status, body) = if attempt == 0 {
                     (
-                        "500 Internal Server Error",
+                        "500 Internal Server Error\r\nx-should-retry: true",
                         r#"{"error":{"message":"temporary upstream failure"}}"#,
                     )
                 } else {
@@ -519,67 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_history_strips_unsigned_thinking_and_empty_messages() {
-        let mut request = base_request(vec![
-            Message {
-                role: Role::Assistant,
-                content: MessageContent::Blocks(vec![
-                    Content::Thinking {
-                        thinking: "completed".to_string(),
-                        signature: None,
-                    },
-                    Content::Text {
-                        text: "answer  \n".to_string(),
-                    },
-                ]),
-            },
-            Message {
-                role: Role::Assistant,
-                content: MessageContent::Blocks(vec![Content::Thinking {
-                    thinking: String::new(),
-                    signature: Some("sig".to_string()),
-                }]),
-            },
-        ]);
-
-        sanitize_anthropic_history(&mut request);
-
-        assert_eq!(request.messages.len(), 1);
-        match &request.messages[0].content {
-            MessageContent::Blocks(blocks) => {
-                assert_eq!(blocks.len(), 1);
-                assert!(matches!(&blocks[0], Content::Text { text } if text == "answer"));
-            }
-            MessageContent::Text(_) => panic!("expected content blocks"),
-        }
-    }
-
-    #[test]
-    fn sanitize_history_preserves_signed_thinking() {
-        let mut request = base_request(vec![Message {
-            role: Role::Assistant,
-            content: MessageContent::Blocks(vec![Content::Thinking {
-                thinking: "completed".to_string(),
-                signature: Some("signature".to_string()),
-            }]),
-        }]);
-
-        sanitize_anthropic_history(&mut request);
-
-        match &request.messages[0].content {
-            MessageContent::Blocks(blocks) => assert!(matches!(
-                &blocks[0],
-                Content::Thinking {
-                    thinking,
-                    signature: Some(signature),
-                } if thinking == "completed" && signature == "signature"
-            )),
-            MessageContent::Text(_) => panic!("expected content blocks"),
-        }
+    fn cache_control_does_not_trim_message_text() {
+        let mut input = serde_json::json!({"messages":[{"role":"user","content":"preserve  \n"}]});
+        inject_cache_control(&mut input);
+        assert_eq!(input["messages"][0]["content"][0]["text"], "preserve  \n");
     }
 
     #[tokio::test]
-    async fn anthropic_chat_retries_transient_upstream_status() {
+    async fn anthropic_chat_retries_explicitly_retryable_upstream_status() {
         let (base_url, attempts, server) = retry_then_success_server().await;
         let provider = AnthropicProvider::new(
             "anthropic",
@@ -601,9 +521,19 @@ mod tests {
         }]);
         request.stream = false;
 
-        let mut stream = provider.chat(request).await.unwrap();
+        let mut stream = ExecutionPlan::bind(
+            &provider,
+            Inbound::Messages(Box::new(request), None),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .execute(&provider, None)
+        .await
+        .unwrap()
+        .stream;
         let event = stream.next().await.unwrap().unwrap();
-        let event = &event.normalized_events()[0];
+        let event = event.event();
 
         assert_eq!(event.event, "message");
         assert_eq!(event.data["id"], "msg_test");

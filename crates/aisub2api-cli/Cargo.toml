@@ -11,6 +11,8 @@ name = "aisub2api"
 path = "src/main.rs"
 
 [dependencies]
+aisub2api-protocol = { path = "../aisub2api-protocol" }
+aisub2api-engine = { path = "../aisub2api-engine" }
 aisub2api-config = { path = "../aisub2api-config" }
 aisub2api-core = { path = "../aisub2api-core" }
 aisub2api-providers = { path = "../aisub2api-providers" }

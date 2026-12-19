@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(super) struct ChatText {
+pub struct ChatText {
+    pub conflict: bool,
     parts: BTreeMap<(u64, u64), TextPart>,
 }
 
@@ -16,7 +17,11 @@ struct TextPart {
 }
 
 impl ChatText {
-    pub(super) fn observe(&mut self, event: &Value, mut emit: impl FnMut(&str, &str)) {
+    pub fn observe(&mut self, event: &Value, mut emit: impl FnMut(&str, &str)) {
+        self.observe_part(event, |_, field, text| emit(field, text));
+    }
+
+    pub fn observe_part(&mut self, event: &Value, mut emit: impl FnMut((u64, u64), &str, &str)) {
         let output = event["output_index"].as_u64().unwrap_or(0);
         let index = event["content_index"].as_u64().unwrap_or(0);
         match event["type"].as_str() {
@@ -30,7 +35,7 @@ impl ChatText {
                 part.field = field;
                 if let Some(delta) = event["delta"].as_str() {
                     part.text.push_str(delta);
-                    emit(field, delta);
+                    emit((output, index), field, delta);
                 }
             }
             Some("response.output_text.done") => {
@@ -39,7 +44,7 @@ impl ChatText {
             Some("response.refusal.done") => {
                 self.snapshot((output, index), "refusal", &event["refusal"], &mut emit)
             }
-            Some("response.content_part.done") => {
+            Some("response.content_part.added" | "response.content_part.done") => {
                 self.part(output, index, &event["part"], &mut emit)
             }
             Some("response.output_item.done") => self.item(output, &event["item"], &mut emit),
@@ -57,7 +62,7 @@ impl ChatText {
         }
     }
 
-    fn item(&mut self, output: u64, item: &Value, emit: &mut impl FnMut(&str, &str)) {
+    fn item(&mut self, output: u64, item: &Value, emit: &mut impl FnMut((u64, u64), &str, &str)) {
         if item["type"] != "message" {
             return;
         }
@@ -66,7 +71,13 @@ impl ChatText {
         }
     }
 
-    fn part(&mut self, output: u64, index: u64, part: &Value, emit: &mut impl FnMut(&str, &str)) {
+    fn part(
+        &mut self,
+        output: u64,
+        index: u64,
+        part: &Value,
+        emit: &mut impl FnMut((u64, u64), &str, &str),
+    ) {
         let key = (output, index);
         match part["type"].as_str() {
             Some("output_text") => {
@@ -91,21 +102,24 @@ impl ChatText {
         key: (u64, u64),
         field: &'static str,
         value: &Value,
-        emit: &mut impl FnMut(&str, &str),
+        emit: &mut impl FnMut((u64, u64), &str, &str),
     ) {
         let Some(text) = value.as_str() else { return };
         let part = self.parts.entry(key).or_default();
         part.field = field;
-        // Delivered bytes cannot be retracted. Never append a conflicting snapshot.
+        if !part.text.is_empty() && !text.starts_with(&part.text) {
+            self.conflict = true;
+            return;
+        }
         if let Some(suffix) = text.strip_prefix(&part.text)
             && !suffix.is_empty()
         {
-            emit(field, suffix);
+            emit(key, field, suffix);
             part.text.push_str(suffix);
         }
     }
 
-    pub(super) fn into_message(self) -> (String, String, Vec<Value>) {
+    pub fn into_message(self) -> (String, String, Vec<Value>) {
         let (mut text, mut refusal, mut annotations) = (String::new(), String::new(), Vec::new());
         let mut offset = 0u64;
         for part in self.parts.into_values() {

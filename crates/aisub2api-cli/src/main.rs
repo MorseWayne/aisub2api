@@ -82,7 +82,7 @@ enum ProviderAction {
     Current,
     /// Add a new provider
     Add {
-        /// Optional provider ID or known provider type (e.g., "copilot")
+        /// Optional provider ID or known provider type (e.g., "chatgpt")
         id: Option<String>,
     },
     /// Edit a provider's configuration
@@ -115,7 +115,7 @@ enum ProviderAction {
         /// Provider ID to fetch models for
         id: String,
     },
-    /// Run an explicit OAuth login flow for ChatGPT or Copilot
+    /// Run an explicit OAuth login flow for ChatGPT
     Login {
         /// Provider ID to authenticate
         id: String,
@@ -358,6 +358,7 @@ async fn handle_provider(action: ProviderAction) {
 
             let (provider_id, provider_type) = match id {
                 Some(provider_id) => {
+                    require_supported_provider(&provider_id);
                     let inferred_type = ProviderType::parse(&provider_id);
                     let provider_type = if is_custom_provider_type(&inferred_type) {
                         prompt_provider_type()
@@ -387,6 +388,7 @@ async fn handle_provider(action: ProviderAction) {
                 }
             };
 
+            require_supported_provider(&provider_id);
             let provider_type = match provider_type {
                 ProviderType::Custom(_) => ProviderType::Custom(provider_id.clone()),
                 ProviderType::CustomAnthropic(_) => {
@@ -416,12 +418,6 @@ async fn handle_provider(action: ProviderAction) {
                 .interact_text()
                 .unwrap();
 
-            let copilot = if provider_type == ProviderType::Copilot {
-                Some(aisub2api_config::settings::CopilotProviderConfig::default())
-            } else {
-                None
-            };
-
             let replaced = settings.providers.contains_key(&provider_id);
             settings.providers.insert(
                 provider_id.clone(),
@@ -430,7 +426,6 @@ async fn handle_provider(action: ProviderAction) {
                     base_url: base_url.clone(),
                     proxy,
                     provider_type: Some(provider_type.clone()),
-                    copilot,
                     chatgpt: None,
                     runtime: Default::default(),
                     reasoning_markers: Default::default(),
@@ -450,7 +445,7 @@ async fn handle_provider(action: ProviderAction) {
             );
 
             // Authenticate if OAuth.
-            if provider_type == ProviderType::Copilot || provider_type == ProviderType::ChatGPT {
+            if provider_type == ProviderType::ChatGPT {
                 println!();
                 println!(
                     "{}",
@@ -723,7 +718,7 @@ async fn handle_provider(action: ProviderAction) {
                 process::exit(1);
             };
             let provider_type = provider_config.resolve_type(&id);
-            if provider_type != ProviderType::ChatGPT && provider_type != ProviderType::Copilot {
+            if provider_type != ProviderType::ChatGPT {
                 eprintln!(
                     "{} Provider \"{}\" uses {} auth and does not support OAuth login.",
                     "Error:".red().bold(),
@@ -1242,17 +1237,6 @@ async fn login_oauth_provider(
     let client = build_oauth_http_client(settings, &provider_config.proxy)
         .map_err(aisub2api_providers::ProviderError::Network)?;
     match provider_type {
-        ProviderType::Copilot => {
-            let auth = aisub2api_providers::copilot::auth::CopilotAuth::new(
-                client,
-                "vscode",
-                settings.http.max_response_body_bytes,
-            )
-            .await?;
-            auth.run_device_flow().await?;
-            let _ = auth.refresh_copilot_token().await;
-            Ok(())
-        }
         ProviderType::ChatGPT => {
             let auth = aisub2api_providers::chatgpt::ChatGptAuth::new(
                 client,
@@ -1301,7 +1285,7 @@ fn build_oauth_http_client(
     settings: &aisub2api_config::Settings,
     proxy: &str,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = aisub2api_providers::http::upstream_client()
         .hickory_dns(true)
         .connect_timeout(std::time::Duration::from_secs(
             settings.http.connect_timeout,
@@ -1440,6 +1424,13 @@ fn is_zombie_process(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn is_process_running(_pid: u32) -> bool {
     false
+}
+
+fn require_supported_provider(id: &str) {
+    if let Err(e) = ProviderType::check_supported(id) {
+        eprintln!("{e}");
+        process::exit(1)
+    }
 }
 
 fn prompt_provider_type() -> ProviderType {

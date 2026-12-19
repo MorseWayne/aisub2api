@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::pin::Pin;
@@ -175,12 +175,62 @@ impl Drop for AbortOnDropStream {
     }
 }
 
+/// Only live requests occupy this table. Concurrent branches poison the
+/// whole overlap, so even the last branch to return cannot publish a parent.
+#[derive(Default, Debug, Clone)]
+struct ActiveTurns(Arc<std::sync::Mutex<HashMap<String, TurnState>>>);
+#[derive(Default, Debug)]
+struct TurnState {
+    count: usize,
+    branched: bool,
+}
+
+#[derive(Debug)]
+struct TurnLease {
+    table: ActiveTurns,
+    id: String,
+}
+impl ActiveTurns {
+    fn acquire(&self, id: &str) -> TurnLease {
+        let mut turns = self.0.lock().expect("active turns");
+        let state = turns.entry(id.to_owned()).or_default();
+        state.count += 1;
+        state.branched |= state.count > 1;
+        TurnLease {
+            table: self.clone(),
+            id: id.to_owned(),
+        }
+    }
+    fn contains(&self, id: &str) -> bool {
+        self.0.lock().expect("active turns").contains_key(id)
+    }
+}
+impl TurnLease {
+    fn exclusive(&self) -> bool {
+        self.table
+            .0
+            .lock()
+            .expect("active turns")
+            .get(&self.id)
+            .is_some_and(|s| !s.branched)
+    }
+}
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        let mut turns = self.table.0.lock().expect("active turns");
+        let state = turns.get_mut(&self.id).expect("registered request");
+        state.count -= 1;
+        if state.count == 0 {
+            turns.remove(&self.id);
+        }
+    }
+}
+
 pub(super) struct ChatGptWebSocketSession {
     cached: Vec<CachedWebSocketConnection>,
     max_idle_connections: usize,
     continuations: HashMap<ContinuationKey, CachedContinuation>,
-    busy: HashSet<ContinuationKey>,
-    generations: HashMap<ContinuationKey, u64>,
+    turns: ActiveTurns,
     next_connection_id: u64,
 }
 
@@ -190,8 +240,7 @@ impl ChatGptWebSocketSession {
             cached: Vec::new(),
             max_idle_connections: max_idle_connections.max(1),
             continuations: HashMap::new(),
-            busy: HashSet::new(),
-            generations: HashMap::new(),
+            turns: Default::default(),
             next_connection_id: 1,
         }
     }
@@ -255,19 +304,12 @@ impl ChatGptWebSocketSession {
     ) -> Option<u64> {
         self.prune_expired_continuations();
         let key = continuation_key(provider, token, body, stable_client_conversation_id)?;
-        if self.busy.contains(&key) {
+        if self.turns.contains(&key.stable_client_conversation_id) {
             return None;
         }
-        if let Some(cached) = self.continuations.get(&key) {
-            return Some(cached.connection_id);
-        }
-        let canonical_body = canonical_request_body(body);
-        let full_input = response_input_items(body)?;
-        let fallback_key =
-            self.synthetic_continuation_fallback_key(&key, &canonical_body, &full_input, None)?;
         self.continuations
-            .get(&fallback_key)
-            .map(|cached| cached.connection_id)
+            .get(&key)
+            .map(|entry| entry.connection_id)
     }
 
     fn prepare_continuation(
@@ -287,141 +329,62 @@ impl ChatGptWebSocketSession {
                 ContinuationDisabledReason::MissingKey,
             );
         };
-        self.clear_conflicting_continuations(&key);
-
+        let id = &key.stable_client_conversation_id;
+        let lease = self.turns.acquire(id);
+        // A checked-out connection consumes its old baseline. Any early
+        // return, including cancellation before the first frame, drops it.
+        self.continuations
+            .retain(|k, _| k.stable_client_conversation_id != *id || k == &key);
+        let cached = self.continuations.remove(&key);
+        let mut turn = ContinuationAttempt {
+            key: Some(key),
+            lease: Some(lease),
+            receipt: None,
+            send_body: body.clone(),
+            disabled_reason: ContinuationDisabledReason::MissingSession,
+            ..Default::default()
+        };
+        if !turn.exclusive() {
+            turn.disabled_reason = ContinuationDisabledReason::Busy;
+            return turn;
+        }
         let Some(full_input) = response_input_items(body) else {
-            self.clear_continuation_for_key(&key);
-            self.bump_generation(&key);
-            return ContinuationAttempt::disabled_with_key(
-                key,
-                body.clone(),
-                ContinuationDisabledReason::InvalidInput,
-            );
+            turn.disabled_reason = ContinuationDisabledReason::InvalidInput;
+            return turn;
         };
-        let canonical_body = canonical_request_body(body);
-
-        if self.busy.contains(&key) {
-            self.clear_continuation_for_key(&key);
-            self.bump_generation(&key);
-            return ContinuationAttempt::disabled_with_key(
-                key,
-                body.clone(),
-                ContinuationDisabledReason::Busy,
-            );
-        }
-
+        turn.full_input = full_input;
+        turn.canonical_body = canonical_request_body(body);
+        turn.update_on_success = true;
         let Some(active_connection_id) = active_connection_id else {
-            let generation = self.current_generation(&key);
-            self.busy.insert(key.clone());
-            return ContinuationAttempt {
-                key: Some(key),
-                send_body: body.clone(),
-                canonical_body,
-                full_input,
-                used: false,
-                synthetic_fallback_used: false,
-                update_on_success: true,
-                owns_busy: true,
-                generation,
-                disabled_reason: ContinuationDisabledReason::ConnectionNotReused,
-            };
+            turn.disabled_reason = ContinuationDisabledReason::ConnectionNotReused;
+            return turn;
         };
-
-        let mut active_key = key.clone();
-        let mut synthetic_fallback_used = false;
-        if !self.continuations.contains_key(&active_key)
-            && let Some(fallback_key) = self.synthetic_continuation_fallback_key(
-                &key,
-                &canonical_body,
-                &full_input,
-                Some(active_connection_id),
-            )
-        {
-            active_key = fallback_key;
-            synthetic_fallback_used = true;
-        }
-
-        if active_key != key && self.busy.contains(&active_key) {
-            self.clear_continuation_for_key(&active_key);
-            self.bump_generation(&active_key);
-            return ContinuationAttempt::disabled_with_key(
-                active_key,
-                body.clone(),
-                ContinuationDisabledReason::Busy,
-            );
-        }
-
-        let generation = self.current_generation(&active_key);
-        let mut send_body = body.clone();
-        let mut used = false;
-        let mut disabled_reason = ContinuationDisabledReason::MissingSession;
-        match self.continuations.get(&active_key) {
-            Some(cached)
-                if !canonical_bodies_match_for_continuation(
-                    &cached.canonical_body,
-                    &canonical_body,
-                    &active_key,
-                    &key,
-                ) =>
-            {
-                info!(
-                    request_id,
-                    transport = "websocket",
-                    websocket_connection_id = active_connection_id,
-                    changed_fields = ?continuation_body_mismatch_fields(&cached.canonical_body, &canonical_body),
-                    "ChatGPT websocket continuation body changed"
-                );
-                self.clear_continuation_for_key(&active_key);
-                disabled_reason = ContinuationDisabledReason::BodyMismatch;
+        turn.disabled_reason = match cached {
+            None => ContinuationDisabledReason::MissingSession,
+            Some(cached) if cached.canonical_body != turn.canonical_body => {
+                info!(request_id,transport="websocket",websocket_connection_id=active_connection_id,
+                      changed_fields=?continuation_body_mismatch_fields(&cached.canonical_body,&turn.canonical_body),
+                      "ChatGPT websocket continuation body changed");
+                ContinuationDisabledReason::BodyMismatch
             }
             Some(cached) if cached.connection_id != active_connection_id => {
-                self.clear_continuation_for_key(&active_key);
-                disabled_reason = ContinuationDisabledReason::ConnectionNotReused;
+                ContinuationDisabledReason::ConnectionNotReused
             }
             Some(cached) if cached.response_id.is_empty() => {
-                self.clear_continuation_for_key(&active_key);
-                disabled_reason = ContinuationDisabledReason::MissingResponseId;
+                ContinuationDisabledReason::MissingResponseId
             }
             Some(cached) => {
-                if let Some(delta) = continuation_delta(cached, &full_input) {
-                    if let Some(object) = send_body.as_object_mut() {
-                        object.insert(
-                            "previous_response_id".to_string(),
-                            Value::String(cached.response_id.clone()),
-                        );
-                        object.insert("input".to_string(), Value::Array(delta));
-                        used = true;
-                        disabled_reason = ContinuationDisabledReason::None;
-                    } else {
-                        self.clear_continuation_for_key(&active_key);
-                        self.bump_generation(&active_key);
-                        return ContinuationAttempt::disabled_with_key(
-                            active_key,
-                            body.clone(),
-                            ContinuationDisabledReason::InvalidBody,
-                        );
-                    }
+                if let Some(delta) = continuation_delta(&cached, &turn.full_input) {
+                    turn.send_body["previous_response_id"] = Value::String(cached.response_id);
+                    turn.send_body["input"] = Value::Array(delta);
+                    turn.used = true;
+                    ContinuationDisabledReason::None
                 } else {
-                    self.clear_continuation_for_key(&active_key);
-                    disabled_reason = ContinuationDisabledReason::PrefixMismatch;
+                    ContinuationDisabledReason::PrefixMismatch
                 }
             }
-            None => {}
-        }
-
-        self.busy.insert(active_key.clone());
-        ContinuationAttempt {
-            key: Some(active_key),
-            send_body,
-            canonical_body,
-            full_input,
-            used,
-            synthetic_fallback_used,
-            update_on_success: true,
-            owns_busy: true,
-            generation,
-            disabled_reason,
-        }
+        };
+        turn
     }
 
     fn complete_continuation(
@@ -429,39 +392,46 @@ impl ChatGptWebSocketSession {
         attempt: &ContinuationAttempt,
         terminal_event: &Value,
         connection_id: u64,
-    ) {
+    ) -> CacheOutcome {
         let Some(key) = attempt.key.as_ref() else {
-            return;
+            return CacheOutcome::Disabled;
         };
-        if attempt.owns_busy {
-            self.busy.remove(key);
+        if !attempt.update_on_success || !attempt.exclusive() {
+            return CacheOutcome::NotExclusive;
         }
-
-        if !attempt.update_on_success {
-            return;
-        }
-        if self.current_generation(key) != attempt.generation {
-            self.clear_continuation_for_key(key);
-            return;
-        }
-
         if !is_successful_completed_event(terminal_event) {
             self.clear_continuation_for_key(key);
-            self.bump_generation(key);
-            return;
+            return CacheOutcome::Unsuccessful;
         }
 
         let Some(response_id) = terminal_response_id(terminal_event) else {
             self.clear_continuation_for_key(key);
-            self.bump_generation(key);
-            return;
+            return CacheOutcome::MissingResponseId;
         };
         let Some(assistant_output_items) = terminal_assistant_output_items(terminal_event) else {
             self.clear_continuation_for_key(key);
-            self.bump_generation(key);
-            return;
+            return CacheOutcome::UnrepresentableOutput;
         };
 
+        if crate::provider::serialized_json_size(&attempt.canonical_body)
+            .unwrap_or(u64::MAX)
+            .saturating_add(
+                attempt
+                    .full_input
+                    .iter()
+                    .chain(&assistant_output_items)
+                    .fold(0u64, |n, v| {
+                        n.saturating_add(
+                            crate::provider::serialized_json_size(v).unwrap_or(u64::MAX),
+                        )
+                    }),
+            )
+            > 4 * 1024 * 1024
+        {
+            self.clear_continuation_for_key(key);
+            return CacheOutcome::TooLarge;
+        }
+        self.invalidate_continuations_for_connection(connection_id);
         self.continuations.insert(
             key.clone(),
             CachedContinuation {
@@ -473,18 +443,7 @@ impl ChatGptWebSocketSession {
                 updated_at: Instant::now(),
             },
         );
-    }
-
-    fn fail_continuation(&mut self, attempt: &ContinuationAttempt) {
-        if let Some(key) = attempt.key.as_ref() {
-            if attempt.owns_busy {
-                self.busy.remove(key);
-            }
-            if attempt.update_on_success || attempt.owns_busy {
-                self.clear_continuation_for_key(key);
-                self.bump_generation(key);
-            }
-        }
+        CacheOutcome::Stored
     }
 
     fn fail_continuation_for_connection(
@@ -495,41 +454,8 @@ impl ChatGptWebSocketSession {
         if let Some(connection_id) = checked_out_connection_id {
             self.invalidate_continuations_for_connection(connection_id);
         }
-        self.fail_continuation(attempt);
-    }
-
-    fn complete_continuation_if_connection_cached(
-        &mut self,
-        attempt: &ContinuationAttempt,
-        terminal_event: &Value,
-        cached_connection_id: Option<u64>,
-        checked_out_connection_id: Option<u64>,
-    ) {
-        if let Some(connection_id) = cached_connection_id {
-            self.complete_continuation(attempt, terminal_event, connection_id);
-        } else {
-            if let Some(connection_id) = checked_out_connection_id {
-                self.invalidate_continuations_for_connection(connection_id);
-            }
-            self.fail_continuation(attempt);
-        }
-    }
-
-    fn clear_conflicting_continuations(&mut self, key: &ContinuationKey) {
-        let conflicts = self
-            .continuations
-            .keys()
-            .chain(self.busy.iter())
-            .filter(|candidate| {
-                candidate.provider_id == key.provider_id
-                    && candidate.stable_client_conversation_id == key.stable_client_conversation_id
-                    && *candidate != key
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for conflict in conflicts {
-            self.clear_continuation_for_key(&conflict);
-            self.bump_generation(&conflict);
+        if let Some(key) = &attempt.key {
+            self.clear_continuation_for_key(key);
         }
     }
 
@@ -540,47 +466,6 @@ impl ChatGptWebSocketSession {
     fn invalidate_continuations_for_connection(&mut self, connection_id: u64) {
         self.continuations
             .retain(|_, cached| cached.connection_id != connection_id);
-    }
-
-    fn synthetic_continuation_fallback_key(
-        &self,
-        key: &ContinuationKey,
-        canonical_body: &Value,
-        full_input: &[Value],
-        required_connection_id: Option<u64>,
-    ) -> Option<ContinuationKey> {
-        if !is_synthetic_continuation_id(&key.stable_client_conversation_id) {
-            return None;
-        }
-
-        self.continuations
-            .iter()
-            .filter(|(candidate, cached)| {
-                candidate != &key
-                    && same_continuation_fallback_scope(candidate, key)
-                    && is_synthetic_continuation_id(&candidate.stable_client_conversation_id)
-                    && !self.busy.contains(*candidate)
-                    && required_connection_id
-                        .is_none_or(|connection_id| cached.connection_id == connection_id)
-                    && !cached.response_id.is_empty()
-                    && canonical_bodies_match_for_continuation(
-                        &cached.canonical_body,
-                        canonical_body,
-                        candidate,
-                        key,
-                    )
-                    && continuation_delta(cached, full_input).is_some()
-            })
-            .max_by_key(|(_, cached)| cached.full_input.len() + cached.assistant_output_items.len())
-            .map(|(candidate, _)| candidate.clone())
-    }
-
-    fn current_generation(&self, key: &ContinuationKey) -> u64 {
-        self.generations.get(key).copied().unwrap_or(0)
-    }
-
-    fn bump_generation(&mut self, key: &ContinuationKey) {
-        *self.generations.entry(key.clone()).or_insert(0) += 1;
     }
 
     fn prune_expired_continuations(&mut self) {
@@ -629,7 +514,6 @@ enum ContinuationDisabledReason {
     MissingKey,
     MissingSession,
     Busy,
-    InvalidBody,
     InvalidInput,
     BodyMismatch,
     PrefixMismatch,
@@ -644,7 +528,6 @@ impl ContinuationDisabledReason {
             Self::MissingKey => "missing_key",
             Self::MissingSession => "missing_session",
             Self::Busy => "busy",
-            Self::InvalidBody => "invalid_body",
             Self::InvalidInput => "invalid_input",
             Self::BodyMismatch => "body_mismatch",
             Self::PrefixMismatch => "prefix_mismatch",
@@ -654,53 +537,44 @@ impl ContinuationDisabledReason {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ContinuationAttempt {
+    lease: Option<TurnLease>,
+    receipt: Option<watch::Receiver<bool>>,
     key: Option<ContinuationKey>,
     send_body: Value,
     canonical_body: Value,
     full_input: Vec<Value>,
     used: bool,
-    synthetic_fallback_used: bool,
     update_on_success: bool,
-    owns_busy: bool,
-    generation: u64,
     disabled_reason: ContinuationDisabledReason,
 }
 
+impl Default for ContinuationAttempt {
+    fn default() -> Self {
+        Self {
+            lease: None,
+            receipt: None,
+            key: None,
+            canonical_body: Value::Null,
+            full_input: Vec::new(),
+            send_body: Value::Null,
+            used: false,
+            update_on_success: false,
+            disabled_reason: ContinuationDisabledReason::MissingKey,
+        }
+    }
+}
 impl ContinuationAttempt {
     fn disabled(body: Value, disabled_reason: ContinuationDisabledReason) -> Self {
         Self {
-            key: None,
-            canonical_body: canonical_request_body(&body),
-            full_input: response_input_items(&body).unwrap_or_default(),
             send_body: body,
-            used: false,
-            synthetic_fallback_used: false,
-            update_on_success: false,
-            owns_busy: false,
-            generation: 0,
             disabled_reason,
+            ..Self::default()
         }
     }
-
-    fn disabled_with_key(
-        key: ContinuationKey,
-        body: Value,
-        disabled_reason: ContinuationDisabledReason,
-    ) -> Self {
-        Self {
-            key: Some(key),
-            canonical_body: canonical_request_body(&body),
-            full_input: response_input_items(&body).unwrap_or_default(),
-            send_body: body,
-            used: false,
-            synthetic_fallback_used: false,
-            update_on_success: false,
-            owns_busy: false,
-            generation: 0,
-            disabled_reason,
-        }
+    fn exclusive(&self) -> bool {
+        self.lease.as_ref().is_some_and(TurnLease::exclusive)
     }
 }
 
@@ -746,46 +620,6 @@ fn websocket_connection_key(
     }
 }
 
-fn same_continuation_fallback_scope(left: &ContinuationKey, right: &ContinuationKey) -> bool {
-    left.provider_id == right.provider_id
-        && left.account_id == right.account_id
-        && left.auth_identity == right.auth_identity
-        && left.model == right.model
-        && left.schema_version == right.schema_version
-}
-
-fn is_synthetic_continuation_id(value: &str) -> bool {
-    value.starts_with("cp-synth-")
-}
-
-fn canonical_bodies_match_for_continuation(
-    cached: &Value,
-    current: &Value,
-    cached_key: &ContinuationKey,
-    current_key: &ContinuationKey,
-) -> bool {
-    if cached == current {
-        return true;
-    }
-    if !is_synthetic_continuation_id(&cached_key.stable_client_conversation_id)
-        || !is_synthetic_continuation_id(&current_key.stable_client_conversation_id)
-        || !same_continuation_fallback_scope(cached_key, current_key)
-    {
-        return false;
-    }
-
-    canonical_body_without_prompt_cache_key(cached)
-        == canonical_body_without_prompt_cache_key(current)
-}
-
-fn canonical_body_without_prompt_cache_key(body: &Value) -> Value {
-    let mut body = body.clone();
-    if let Some(object) = body.as_object_mut() {
-        object.remove("prompt_cache_key");
-    }
-    body
-}
-
 /// Diagnose a mismatch without logging prompts, tools, identities or values.
 fn continuation_body_mismatch_fields(cached: &Value, current: &Value) -> Vec<String> {
     let mut fields = std::collections::BTreeSet::new();
@@ -811,40 +645,13 @@ fn continuation_body_mismatch_fields(cached: &Value, current: &Value) -> Vec<Str
 }
 
 fn continuation_delta(cached: &CachedContinuation, full_input: &[Value]) -> Option<Vec<Value>> {
-    if !cached.assistant_output_items.is_empty() {
-        let mut baseline = cached.full_input.clone();
-        baseline.extend(cached.assistant_output_items.clone());
-        if full_input.starts_with(&baseline) && full_input.len() > baseline.len() {
-            return Some(full_input[baseline.len()..].to_vec());
-        }
-    }
-
-    continuation_delta_with_inferred_assistant_prefix(cached, full_input)
-}
-
-fn continuation_delta_with_inferred_assistant_prefix(
-    cached: &CachedContinuation,
-    full_input: &[Value],
-) -> Option<Vec<Value>> {
-    if !full_input.starts_with(&cached.full_input) || full_input.len() <= cached.full_input.len() {
+    if cached.assistant_output_items.is_empty() {
         return None;
     }
-
-    let mut delta_start = cached.full_input.len();
-    while delta_start < full_input.len()
-        && is_assistant_output_prefix_candidate(&full_input[delta_start])
-    {
-        delta_start += 1;
-    }
-    (delta_start < full_input.len()).then(|| full_input[delta_start..].to_vec())
-}
-
-fn is_assistant_output_prefix_candidate(item: &Value) -> bool {
-    item.get("role").and_then(Value::as_str) == Some("assistant")
-        || matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call")
-        )
+    let suffix = full_input
+        .strip_prefix(cached.full_input.as_slice())?
+        .strip_prefix(cached.assistant_output_items.as_slice())?;
+    (!suffix.is_empty()).then(|| suffix.to_vec())
 }
 
 fn continuation_key(
@@ -869,6 +676,7 @@ fn continuation_key(
             && !key.account_id.is_empty()
             && !key.model.is_empty()
             && !key.stable_client_conversation_id.is_empty()
+            && !key.stable_client_conversation_id.starts_with("cp-synth-")
     })
 }
 
@@ -883,8 +691,20 @@ fn canonical_request_body(body: &Value) -> Value {
         object.remove("previous_response_id");
         object.remove("type");
         object.remove("generate");
-        object.remove("client_metadata");
-        object.remove("stream_options");
+        if let Some(meta) = object
+            .get_mut("client_metadata")
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("turn_id");
+            // Ignore only transient IDs. Unrecognized metadata must participate
+            // in equality instead of silently authorizing continuation.
+            if let Some(raw) = meta.get("x-codex-turn-metadata").and_then(Value::as_str)
+                && let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(raw)
+            {
+                fields.remove("turn_id");
+                meta.insert("x-codex-turn-metadata".into(), Value::Object(fields));
+            }
+        }
     }
     canonical_json_value(body)
 }
@@ -929,19 +749,33 @@ fn terminal_response_id(event: &Value) -> Option<&str> {
 }
 
 fn terminal_assistant_output_items(event: &Value) -> Option<Vec<Value>> {
-    let Some(output) = event
-        .get("response")
-        .unwrap_or(event)
-        .get("output")
-        .and_then(Value::as_array)
-    else {
-        return Some(Vec::new());
-    };
+    let output = event.pointer("/response/output")?.as_array()?;
+    if output.is_empty() {
+        return None;
+    }
     let mut items = Vec::new();
     for item in output {
-        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+        // A client that cannot replay this item exactly must send the full request.
+        if item["type"] == "reasoning" {
+            items.push(item.clone());
             continue;
         }
+        let allowed: &[&str] = match item["type"].as_str()? {
+            "message" => &["type", "id", "status", "role", "content"],
+            "function_call" => &["type", "id", "status", "name", "call_id", "arguments"],
+            "custom_tool_call" => &["type", "id", "status", "name", "call_id", "input"],
+            _ => return None,
+        };
+        if item
+            .as_object()?
+            .keys()
+            .any(|k| !allowed.contains(&k.as_str()))
+            || item.get("phase").is_some()
+            || item.get("status").is_some_and(|s| s != "completed")
+        {
+            return None;
+        }
+
         items.push(assistant_output_item_to_input_prefix_item(item)?);
     }
     Some(items)
@@ -965,25 +799,24 @@ fn assistant_message_output_to_input_item(item: &Value) -> Option<Value> {
         return None;
     }
     let content = item.get("content")?.as_array()?;
-    let mut text_parts = Vec::new();
-    for part in content {
-        match part.get("type").and_then(Value::as_str) {
-            Some("output_text") => {
-                text_parts.push(part.get("text").and_then(Value::as_str).unwrap_or_default());
-            }
-            Some("refusal") => {
-                text_parts.push(
-                    part.get("refusal")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
-            }
-            Some(_) | None => return None,
-        }
+    let [part] = content.as_slice() else {
+        return None;
+    };
+    if part
+        .as_object()?
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "text" | "annotations"))
+        || part["type"] != "output_text"
+        || part
+            .get("annotations")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
     }
+    let text = part["text"].as_str()?;
     Some(Value::Object(Map::from_iter([
         ("role".to_string(), Value::String("assistant".to_string())),
-        ("content".to_string(), Value::String(text_parts.join("\n"))),
+        ("content".to_string(), Value::String(text.to_owned())),
     ])))
 }
 
@@ -1034,6 +867,7 @@ pub(super) struct ChatGptWebSocketStreamStart {
 
 pub(super) struct ChatGptWebSocketRequestContext<'a> {
     pub(super) session: super::WebSocketSession,
+    pub(super) attempts: crate::http::UpstreamRetryBudget,
     pub(super) marker_mode: ReasoningMarkerMode,
     pub(super) stable_client_conversation_id: Option<&'a str>,
     pub(super) request_id: u64,
@@ -1053,6 +887,7 @@ where
 {
     let ChatGptWebSocketRequestContext {
         session: websocket_session,
+        attempts,
         marker_mode,
         stable_client_conversation_id,
         request_id,
@@ -1076,7 +911,7 @@ where
             return Err(error);
         }
     };
-    let continuation = websocket_session.lock().await.prepare_continuation(
+    let mut continuation = websocket_session.lock().await.prepare_continuation(
         provider,
         token,
         &body,
@@ -1084,6 +919,7 @@ where
         checked_out_connection_id,
         request_id,
     );
+    continuation.receipt = Some(attempts.delivery.subscribe());
     let upstream_send_body_bytes =
         serde_json::to_vec(&continuation.send_body).map_or(0, |bytes| bytes.len());
     let continuation_used = continuation.used;
@@ -1093,7 +929,6 @@ where
         transport = "websocket",
         continuation_key_present = continuation.key.is_some(),
         continuation_used = continuation.used,
-        continuation_synthetic_fallback_used = continuation.synthetic_fallback_used,
         continuation_disabled_reason = continuation.disabled_reason.as_str(),
         continuation_send_body_bytes = upstream_send_body_bytes,
         continuation_websocket_reused = reused,
@@ -1146,6 +981,14 @@ where
     // One budget covers sending and every prelude/control frame. Individual
     // ping/pong or metadata messages must not extend startup indefinitely.
     let startup = tokio::time::timeout(startup_timeout, async {
+        let attempt_id = attempts
+            .begin()
+            .map_err(|e| ChatGptWebSocketStartError::new(e, false))?;
+        tracing::debug!(
+            request_id,
+            attempt_id,
+            "starting upstream WebSocket attempt"
+        );
         let mut early_events = send_websocket_request(
             &mut connection,
             request_text,
@@ -1417,6 +1260,17 @@ async fn checkout_connection(
     Ok((connection, false, None))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CacheOutcome {
+    Stored,
+    Disabled,
+    NotExclusive,
+    Unsuccessful,
+    MissingResponseId,
+    UnrepresentableOutput,
+    TooLarge,
+}
+
 struct WebSocketCompletionContext {
     request_id: u64,
     request_websocket_reused: bool,
@@ -1436,14 +1290,27 @@ async fn complete_and_store_connection(
         request_websocket_reused,
         checked_out_connection_id,
     } = context;
+    // No session lock while the projection or the downstream is pending.
+    // Unconfirmed prefixes never enter the continuation registry.
+    if continuation.update_on_success {
+        let accepted = match continuation.receipt.clone() {
+            Some(mut receipt) => receipt.wait_for(|v| *v).await.is_ok(),
+            None => false,
+        };
+        if !accepted {
+            websocket_session
+                .lock()
+                .await
+                .fail_continuation_for_connection(continuation, checked_out_connection_id);
+            close_or_release_websocket(connection.stream).await;
+            return;
+        }
+    }
     let mut session = websocket_session.lock().await;
     let cached_connection_id = session.store_connection(connection, key, checked_out_connection_id);
-    session.complete_continuation_if_connection_cached(
-        continuation,
-        terminal_event,
-        Some(cached_connection_id),
-        checked_out_connection_id,
-    );
+    let cache_outcome =
+        session.complete_continuation(continuation, terminal_event, cached_connection_id);
+    let continuation_cached = cache_outcome == CacheOutcome::Stored;
     drop(session);
 
     info!(
@@ -1452,7 +1319,8 @@ async fn complete_and_store_connection(
         websocket_reused = request_websocket_reused,
         websocket_cached = true,
         websocket_connection_id = cached_connection_id,
-        continuation_cached = true,
+        continuation_cached,
+        continuation_cache_outcome=?cache_outcome,
         "ChatGPT websocket response stream completed"
     );
 }
@@ -1553,7 +1421,9 @@ fn websocket_headers(
                 .map_err(invalid_header_error("x-codex-routing-hint"))?,
         );
     }
-    if let Some(turn_metadata) = super::responses::codex_turn_metadata(body) {
+    if let Some(turn_metadata) =
+        super::responses::codex_turn_metadata(body).filter(|v| v.len() <= 4096)
+    {
         headers.insert(
             HeaderName::from_static("x-codex-turn-metadata"),
             HeaderValue::from_str(turn_metadata)
@@ -1706,7 +1576,7 @@ fn resolve_websocket_proxy(
     }
 
     for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
-        if let Some(proxy) = env::var_os(key)
+        if let Some(proxy) = proxy_variable(key)
             .and_then(|value| value.into_string().ok())
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -1763,8 +1633,28 @@ fn validate_websocket_proxy_url(proxy: &str) -> Result<(), ChatGptWebSocketStart
     Ok(())
 }
 
+// Environment-based proxy tests run concurrently with loopback traffic.
+// Keep their injected proxy local to the test task.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static PROXY_FIXTURE:String;
+}
+
+fn proxy_variable(key: &str) -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Ok(value) = PROXY_FIXTURE.try_with(|url| match key {
+        "HTTPS_PROXY" => Some(std::ffi::OsString::from(url)),
+        "NO_PROXY" => Some(std::ffi::OsString::from("127.0.0.1,localhost")),
+        _ => None,
+    }) {
+        return value;
+    }
+    env::var_os(key)
+}
+
 fn no_proxy_matches(target_url: &Url) -> Result<bool, ChatGptWebSocketStartError> {
-    let Some(raw_no_proxy) = env::var_os("NO_PROXY").or_else(|| env::var_os("no_proxy")) else {
+    let Some(raw_no_proxy) = proxy_variable("NO_PROXY").or_else(|| proxy_variable("no_proxy"))
+    else {
         return Ok(false);
     };
     let Some(no_proxy) = raw_no_proxy.to_str() else {
@@ -2791,14 +2681,15 @@ mod tests {
             "model": "gpt-5.3-codex",
             "text": {"verbosity": "high"},
             "tools": [{"name": "Read", "type": "function"}],
-            "client_metadata": {"x-codex-turn-metadata": "turn-1"},
+            "client_metadata": {"turn_id": "turn-1"},
             "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"}
         }));
         let second = canonical_request_body(&json!({
             "tools": [{"type": "function", "name": "Read"}],
             "text": {"verbosity": "high"},
             "model": "gpt-5.3-codex",
-            "client_metadata": {"x-codex-turn-metadata": "turn-2"},
+            "client_metadata": {"turn_id": "turn-2"},
+            "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"},
             "input": [{"role": "user", "content": "different"}]
         }));
         let changed = canonical_request_body(&json!({
@@ -2812,7 +2703,7 @@ mod tests {
         assert_ne!(first, changed);
         assert_eq!(
             continuation_body_mismatch_fields(&first, &changed),
-            ["text"]
+            ["client_metadata", "stream_options", "text"]
         );
     }
 
@@ -2836,114 +2727,6 @@ mod tests {
         let changed = Value::Object(Map::from_iter([(long_key, json!("private value"))]));
         let names = continuation_body_mismatch_fields(&json!({}), &changed);
         assert_eq!(names[0].chars().count(), 64);
-    }
-
-    #[test]
-    fn continuation_synthetic_fallback_uses_prefix_match_across_drifted_ids() {
-        let cached_key = ContinuationKey {
-            provider_id: "chatgpt".to_string(),
-            account_id: "account".to_string(),
-            auth_identity: "owner".to_string(),
-            model: "gpt-5.5".to_string(),
-            stable_client_conversation_id: "cp-synth-old".to_string(),
-            schema_version: CHATGPT_CONTINUATION_SCHEMA_VERSION,
-        };
-        let current_key = ContinuationKey {
-            stable_client_conversation_id: "cp-synth-new".to_string(),
-            ..cached_key.clone()
-        };
-        let cached_input = vec![json!({"role": "user", "content": "first"})];
-        let assistant_output = vec![json!({"role": "assistant", "content": "answer"})];
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"role": "assistant", "content": "answer"}),
-            json!({"role": "user", "content": "follow-up"}),
-        ];
-        let mut session = ChatGptWebSocketSession::new(4);
-        session.continuations.insert(
-            cached_key.clone(),
-            CachedContinuation {
-                canonical_body: canonical_request_body(&json!({
-                    "model": "gpt-5.5",
-                    "stream": true,
-                    "prompt_cache_key": "cp-synth-old",
-                    "input": cached_input,
-                })),
-                full_input: vec![json!({"role": "user", "content": "first"})],
-                assistant_output_items: assistant_output,
-                response_id: "resp-1".to_string(),
-                connection_id: 1,
-                updated_at: Instant::now(),
-            },
-        );
-        let current_canonical = canonical_request_body(&json!({
-            "model": "gpt-5.5",
-            "stream": true,
-            "prompt_cache_key": "cp-synth-new",
-            "input": full_input,
-        }));
-
-        let fallback = session.synthetic_continuation_fallback_key(
-            &current_key,
-            &current_canonical,
-            &[
-                json!({"role": "user", "content": "first"}),
-                json!({"role": "assistant", "content": "answer"}),
-                json!({"role": "user", "content": "follow-up"}),
-            ],
-            Some(1),
-        );
-
-        assert_eq!(fallback, Some(cached_key));
-    }
-
-    #[test]
-    fn continuation_synthetic_fallback_rejects_non_synthetic_ids() {
-        let cached_key = ContinuationKey {
-            provider_id: "chatgpt".to_string(),
-            account_id: "account".to_string(),
-            auth_identity: "owner".to_string(),
-            model: "gpt-5.5".to_string(),
-            stable_client_conversation_id: "explicit-old".to_string(),
-            schema_version: CHATGPT_CONTINUATION_SCHEMA_VERSION,
-        };
-        let current_key = ContinuationKey {
-            stable_client_conversation_id: "explicit-new".to_string(),
-            ..cached_key.clone()
-        };
-        let mut session = ChatGptWebSocketSession::new(4);
-        session.continuations.insert(
-            cached_key,
-            CachedContinuation {
-                canonical_body: canonical_request_body(&json!({
-                    "model": "gpt-5.5",
-                    "prompt_cache_key": "explicit-old",
-                    "input": [{"role": "user", "content": "first"}],
-                })),
-                full_input: vec![json!({"role": "user", "content": "first"})],
-                assistant_output_items: vec![json!({"role": "assistant", "content": "answer"})],
-                response_id: "resp-1".to_string(),
-                connection_id: 1,
-                updated_at: Instant::now(),
-            },
-        );
-
-        let fallback = session.synthetic_continuation_fallback_key(
-            &current_key,
-            &canonical_request_body(&json!({
-                "model": "gpt-5.5",
-                "prompt_cache_key": "explicit-new",
-                "input": [{"role": "user", "content": "first"}],
-            })),
-            &[
-                json!({"role": "user", "content": "first"}),
-                json!({"role": "assistant", "content": "answer"}),
-                json!({"role": "user", "content": "follow-up"}),
-            ],
-            Some(1),
-        );
-
-        assert_eq!(fallback, None);
     }
 
     #[test]
@@ -2999,7 +2782,7 @@ mod tests {
     }
 
     #[test]
-    fn continuation_allows_terminal_event_without_output_items() {
+    fn missing_output_cannot_seed_a_continuation() {
         let event = json!({
             "type": "response.completed",
             "response": {
@@ -3008,125 +2791,41 @@ mod tests {
             }
         });
 
-        let items = terminal_assistant_output_items(&event).expect("missing output is cacheable");
-
-        assert!(items.is_empty());
+        assert!(terminal_assistant_output_items(&event).is_none());
     }
 
     #[test]
-    fn continuation_delta_allows_client_to_omit_cached_assistant_output() {
-        let cached = CachedContinuation {
+    fn continuation_requires_all_output_items_including_reasoning() {
+        let prev = json!({"role":"user","content":"first"});
+        let answer = json!({"role":"assistant","content":"original"});
+        let next = json!({"role":"user","content":"next"});
+        let reasoning = json!({"type":"reasoning","encrypted_content":"opaque"});
+        let mut cached = CachedContinuation {
             canonical_body: json!({}),
-            full_input: vec![json!({"role": "user", "content": "first"})],
-            assistant_output_items: vec![json!({"role": "assistant", "content": "answer"})],
-            response_id: "resp-1".to_string(),
+            full_input: vec![prev.clone()],
+            assistant_output_items: vec![answer.clone()],
+            response_id: "r".into(),
             connection_id: 1,
             updated_at: Instant::now(),
         };
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"role": "user", "content": "follow-up"}),
-        ];
-
-        let delta = continuation_delta(&cached, &full_input).expect("delta");
-
-        assert_eq!(delta, vec![json!({"role": "user", "content": "follow-up"})]);
-    }
-
-    #[test]
-    fn continuation_delta_infers_missing_assistant_prefix() {
-        let cached = CachedContinuation {
-            canonical_body: json!({}),
-            full_input: vec![json!({"role": "user", "content": "first"})],
-            assistant_output_items: Vec::new(),
-            response_id: "resp-1".to_string(),
-            connection_id: 1,
-            updated_at: Instant::now(),
-        };
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"role": "assistant", "content": "answer"}),
-            json!({"role": "user", "content": "follow-up"}),
-        ];
-
-        let delta = continuation_delta(&cached, &full_input).expect("delta");
-
-        assert_eq!(delta, vec![json!({"role": "user", "content": "follow-up"})]);
-    }
-
-    #[test]
-    fn continuation_delta_keeps_tool_output_after_inferred_function_call() {
-        let cached = CachedContinuation {
-            canonical_body: json!({}),
-            full_input: vec![json!({"role": "user", "content": "first"})],
-            assistant_output_items: Vec::new(),
-            response_id: "resp-1".to_string(),
-            connection_id: 1,
-            updated_at: Instant::now(),
-        };
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"type": "function_call", "call_id": "call-1", "name": "Read", "arguments": "{}"}),
-            json!({"type": "function_call_output", "call_id": "call-1", "output": "result"}),
-        ];
-
-        let delta = continuation_delta(&cached, &full_input).expect("delta");
-
-        assert_eq!(
-            delta,
-            vec![json!({"type": "function_call_output", "call_id": "call-1", "output": "result"})]
+        for suffix in [
+            vec![],
+            vec![json!({"role":"assistant","content":"edited"})],
+            vec![json!({"type":"function_call","call_id":"unrelated"})],
+        ] {
+            let mut request = vec![prev.clone()];
+            request.extend(suffix);
+            request.push(next.clone());
+            assert!(continuation_delta(&cached, &request).is_none());
+        }
+        let event = json!({"response":{"output":[reasoning,{"type":"message","role":"assistant","content":[{"type":"output_text","text":"original"}]}]}});
+        cached.assistant_output_items = terminal_assistant_output_items(&event).unwrap();
+        assert!(
+            continuation_delta(&cached, &[prev.clone(), answer.clone(), next.clone()]).is_none()
         );
-    }
-
-    #[test]
-    fn continuation_delta_keeps_tool_output_after_inferred_custom_tool_call() {
-        let cached = CachedContinuation {
-            canonical_body: json!({}),
-            full_input: vec![json!({"role": "user", "content": "first"})],
-            assistant_output_items: Vec::new(),
-            response_id: "resp-1".to_string(),
-            connection_id: 1,
-            updated_at: Instant::now(),
-        };
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"type": "custom_tool_call", "call_id": "call-1", "name": "Bash", "input": "git status --short"}),
-            json!({"type": "custom_tool_call_output", "call_id": "call-1", "output": "result"}),
-        ];
-
-        let delta = continuation_delta(&cached, &full_input).expect("delta");
-
         assert_eq!(
-            delta,
-            vec![
-                json!({"type": "custom_tool_call_output", "call_id": "call-1", "output": "result"})
-            ]
-        );
-    }
-
-    #[test]
-    fn continuation_skips_reasoning_output_prefix_items() {
-        let event = json!({
-            "type": "response.completed",
-            "response": {
-                "id": "resp-1",
-                "status": "completed",
-                "output": [
-                    {"type": "reasoning", "encrypted_content": "opaque"},
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "hello"}]
-                    }
-                ]
-            }
-        });
-
-        let items = terminal_assistant_output_items(&event).expect("reasoning is skipped");
-
-        assert_eq!(
-            items,
-            vec![json!({"role": "assistant", "content": "hello"})]
+            continuation_delta(&cached, &[prev, reasoning, answer, next.clone()]),
+            Some(vec![next])
         );
     }
 
@@ -3145,59 +2844,47 @@ mod tests {
     }
 
     #[test]
-    fn continuation_synthetic_fallback_rejects_different_connection_id() {
-        let cached_key = ContinuationKey {
-            provider_id: "chatgpt".to_string(),
-            account_id: "account".to_string(),
-            auth_identity: "owner".to_string(),
-            model: "gpt-5.5".to_string(),
-            stable_client_conversation_id: "cp-synth-old".to_string(),
-            schema_version: CHATGPT_CONTINUATION_SCHEMA_VERSION,
-        };
-        let current_key = ContinuationKey {
-            stable_client_conversation_id: "cp-synth-new".to_string(),
-            ..cached_key.clone()
-        };
-        let full_input = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"role": "assistant", "content": "answer"}),
-            json!({"role": "user", "content": "follow-up"}),
-        ];
-        let mut session = ChatGptWebSocketSession::new(4);
-        session.continuations.insert(
-            cached_key,
-            CachedContinuation {
-                canonical_body: canonical_request_body(&json!({
-                    "model": "gpt-5.5",
-                    "stream": true,
-                    "prompt_cache_key": "cp-synth-old",
-                    "input": [{"role": "user", "content": "first"}],
-                })),
-                full_input: vec![json!({"role": "user", "content": "first"})],
-                assistant_output_items: vec![json!({"role": "assistant", "content": "answer"})],
-                response_id: "resp-old".to_string(),
-                connection_id: 1,
-                updated_at: Instant::now(),
-            },
-        );
+    fn turn_ownership_expires_on_drop_and_never_resurrects_an_overlapping_branch() {
+        let turns = ActiveTurns::default();
+        let first = turns.acquire("a");
+        let second = turns.acquire("a");
+        assert!(!first.exclusive());
+        drop(second);
+        assert!(!first.exclusive());
+        drop(first);
+        assert!(turns.acquire("a").exclusive());
+        for n in 0..2048 {
+            drop(turns.acquire(&n.to_string()));
+        }
+        assert!(turns.0.lock().unwrap().is_empty());
+    }
 
-        let fallback = session.synthetic_continuation_fallback_key(
-            &current_key,
-            &canonical_request_body(&json!({
-                "model": "gpt-5.5",
-                "stream": true,
-                "prompt_cache_key": "cp-synth-new",
-                "input": full_input,
-            })),
-            &[
-                json!({"role": "user", "content": "first"}),
-                json!({"role": "assistant", "content": "answer"}),
-                json!({"role": "user", "content": "follow-up"}),
-            ],
-            Some(2),
-        );
-
-        assert_eq!(fallback, None);
+    #[test]
+    fn rejected_history_has_no_persistent_state() {
+        let mut session = ChatGptWebSocketSession::new(1);
+        let terminal = serde_json::json!({"type":"response.completed","response":{"id":"r","output":[{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"test","logprobs":[]}]}]}});
+        for i in 0..2048 {
+            let key = ContinuationKey {
+                provider_id: "p".into(),
+                account_id: "owner".into(),
+                auth_identity: "id".into(),
+                model: "m".into(),
+                stable_client_conversation_id: i.to_string(),
+                schema_version: CHATGPT_CONTINUATION_SCHEMA_VERSION,
+            };
+            let turn = ContinuationAttempt {
+                lease: Some(session.turns.acquire(&key.stable_client_conversation_id)),
+                key: Some(key),
+                update_on_success: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                session.complete_continuation(&turn, &terminal, 1),
+                CacheOutcome::UnrepresentableOutput
+            );
+        }
+        assert!(session.turns.0.lock().unwrap().is_empty());
+        assert!(session.continuations.is_empty());
     }
 
     #[test]
@@ -3212,41 +2899,20 @@ mod tests {
             schema_version: CHATGPT_CONTINUATION_SCHEMA_VERSION,
         };
         let attempt = ContinuationAttempt {
+            receipt: Default::default(),
             key: Some(key.clone()),
             send_body: json!({}),
             canonical_body: json!({"model": "gpt-5.5"}),
             full_input: vec![json!({"role": "user", "content": "hi"})],
             used: true,
-            synthetic_fallback_used: false,
             update_on_success: true,
-            owns_busy: true,
-            generation: 0,
+            lease: Some(session.turns.acquire(&key.stable_client_conversation_id)),
             disabled_reason: ContinuationDisabledReason::None,
         };
-        session.busy.insert(key.clone());
-        let terminal_event = json!({
-            "type": "response.completed",
-            "response": {
-                "id": "resp-new",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "hello"}]
-                }]
-            }
-        });
-
-        session.complete_continuation_if_connection_cached(
-            &attempt,
-            &terminal_event,
-            None,
-            Some(1),
-        );
-
+        session.fail_continuation_for_connection(&attempt, Some(1));
         assert!(session.continuations.is_empty());
-        assert!(session.busy.is_empty());
-        assert_eq!(session.current_generation(&key), 1);
+        drop(attempt);
+        assert!(!session.turns.contains(&key.stable_client_conversation_id));
     }
 
     #[test]
@@ -3282,15 +2948,14 @@ mod tests {
     #[test]
     fn continuation_stale_previous_response_error_allows_sse_fallback_only_when_used() {
         let attempt = ContinuationAttempt {
+            receipt: Default::default(),
             key: None,
             send_body: json!({}),
             canonical_body: json!({}),
             full_input: Vec::new(),
             used: true,
-            synthetic_fallback_used: false,
             update_on_success: true,
-            owns_busy: true,
-            generation: 0,
+            lease: None,
             disabled_reason: ContinuationDisabledReason::None,
         };
         let error_event = json!({

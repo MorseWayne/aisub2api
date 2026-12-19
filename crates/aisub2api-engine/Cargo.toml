@@ -1,0 +1,17 @@
+[package]
+name = "aisub2api-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aisub2api-config = { path = "../aisub2api-config" }
+aisub2api-core = { path = "../aisub2api-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+aisub2api-protocol = { path = "../aisub2api-protocol" }
+async-trait = "0.1"
+http = "1"
+tokio = { workspace = true }
+futures = "0.3"

@@ -38,11 +38,11 @@
   <text class="mono muted" x="397" y="267">↑↓ / j k 选择，Enter 确认，Esc 取消</text>
   <text class="mono muted" x="418" y="316">OpenAI — API key</text>
   <text class="mono muted" x="418" y="356">Anthropic — API key</text>
-  <text class="mono muted" x="418" y="396">GitHub Copilot — OAuth, no API key needed</text>
-  <rect x="394" y="415" width="628" height="44" rx="5" fill="#22d3ee"/>
-  <text class="mono key bold" x="418" y="445">▸ ChatGPT — ChatGPT OAuth</text>
-  <text class="mono muted" x="418" y="492">OpenRouter — API key, OpenAI-compatible</text>
+  <rect x="394" y="373" width="628" height="44" rx="5" fill="#22d3ee"/>
+  <text class="mono key bold" x="418" y="403">▸ ChatGPT — ChatGPT OAuth</text>
+  <text class="mono muted" x="418" y="450">OpenRouter — API key, OpenAI-compatible</text>
 
+  <text class="mono muted" x="418" y="496">Google — API key, OpenAI-compatible</text>
   <rect x="24" y="668" width="1152" height="32" fill="#0f766e"/>
   <text class="mono small text" x="44" y="691"> ←→ menu/content  ↑↓ move   Enter select  Esc cancel</text>
 </svg>

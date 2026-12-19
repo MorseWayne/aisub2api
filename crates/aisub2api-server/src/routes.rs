@@ -1,37 +1,42 @@
+use aisub2api_engine::{
+    ExecutionPlan,
+    execution::{Execution, Limits as StreamResponseConfig},
+};
+use aisub2api_protocol::{Inbound, Protocol, lifecycle::Outcome};
 use std::convert::Infallible;
-use std::hash::{Hash, Hasher};
-use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aisub2api_config::settings::{
     ModelReasoningEffort, ProviderType, REASONING_MARKER_MODE_EXTRA_KEY, ReasoningMarkerMode,
 };
 use aisub2api_core::*;
+use aisub2api_protocol::SseEvent;
+use aisub2api_protocol::messages::*;
 use aisub2api_providers::chatgpt::{CLAUDE_CODE_CONTEXT_1M_BETA, VIRTUAL_CONTEXT_1M_EXTRA_KEY};
-use aisub2api_providers::openai_request_log_info;
 use aisub2api_providers::provider::{
-    NativeProviderEvent, NativeResponsesRequest, NativeResponsesResponse, Provider, ProviderError,
-    ProviderEvent, ProviderRequestMetadata, ProviderRequestObserver, ProviderRequestObserverEvent,
-    ProviderRequestObserverEventKind, ProviderUsageMetadata, UpstreamErrorMetadata,
+    Provider, ProviderError, ProviderEvent, ProviderRequestMetadata, ProviderRequestObserver,
+    ProviderRequestObserverEvent, ProviderRequestObserverEventKind, ProviderUsageMetadata,
+    UpstreamErrorMetadata,
 };
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+#[cfg(test)]
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
-use std::collections::hash_map::DefaultHasher;
+
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, broadcast};
-use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
-use tracing::{Instrument, debug, error, info, warn};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::MissedTickBehavior;
+use tracing::{Instrument, error, info, warn};
 use uuid::Uuid;
 
 use crate::app::{
-    AppState, ConcurrencyAcquireError, ConcurrencyLimiter, InflightEvent, InflightFailure,
-    RequestObservabilityEvent, RequestPayloadStats, TokenUsage,
+    AppState, ConcurrencyAcquireError, ConcurrencyLimiter, RequestObservabilityEvent,
+    RequestPayloadStats, TokenUsage,
 };
 use crate::downstream::{
     DownstreamProtocol, InferenceApi, openai_error_response, protocol_error_response,
@@ -58,26 +63,18 @@ fn check_auth(headers: &HeaderMap, auth_token: &str) -> bool {
     false
 }
 
-fn attach_client_session_metadata(
-    mut request: MessagesRequest,
-    headers: &HeaderMap,
-) -> MessagesRequest {
-    if request_has_stable_client_session(&request) {
-        return request;
+fn attach_client_session_metadata(request: &mut MessagesRequest, headers: &HeaderMap) {
+    if request_has_stable_client_session(request) {
+        return;
     }
     let Some(session_id) = client_session_id_from_headers(headers) else {
-        return request;
+        return;
     };
     request
         .extra
         .insert("client_session_id".to_string(), json!(session_id));
-    request
 }
-
-fn attach_virtual_context_metadata(
-    mut request: MessagesRequest,
-    headers: &HeaderMap,
-) -> MessagesRequest {
+fn attach_virtual_context_metadata(request: &mut MessagesRequest, headers: &HeaderMap) {
     let virtual_context = headers
         .get_all("anthropic-beta")
         .iter()
@@ -93,7 +90,6 @@ fn attach_virtual_context_metadata(
             .extra
             .insert(VIRTUAL_CONTEXT_1M_EXTRA_KEY.to_string(), Value::Bool(true));
     }
-    request
 }
 
 fn request_has_stable_client_session(request: &MessagesRequest) -> bool {
@@ -151,9 +147,9 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
     state: &AppState,
     mut request: Request,
     api: InferenceApi,
-) -> Result<T, Box<Response>> {
+) -> Result<(T, u64), Box<Response>> {
     let start = std::time::Instant::now();
-    let limit = {
+    let (limit, generation) = {
         let settings = state.settings.read().await;
         if !check_auth(request.headers(), &settings.server.auth_token) {
             state.metrics.record_request();
@@ -163,7 +159,10 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
                 &ErrorResponse::authentication("invalid API key"),
             )));
         }
-        settings.limits.max_request_body_bytes
+        (
+            settings.limits.max_request_body_bytes,
+            state.generation.load(std::sync::atomic::Ordering::Acquire),
+        )
     };
     DefaultBodyLimit::max(limit).apply(&mut request);
     let path = request.uri().path().to_owned();
@@ -172,7 +171,7 @@ pub(crate) async fn read_inference_json<T: serde::de::DeserializeOwned>(
         .get("content-length")
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
     match Json::<T>::from_request(request, state).await {
-        Ok(Json(value)) => Ok(value),
+        Ok(Json(value)) => Ok((value, generation)),
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             state.metrics.record_request();
             record_request_error(state, start);
@@ -216,94 +215,78 @@ pub async fn messages(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    let request = match read_inference_json(&state, request, InferenceApi::Anthropic).await {
-        Ok(request) => request,
-        Err(response) => return *response,
+    let (raw, generation): (Value, u64) =
+        match read_inference_json(&state, request, InferenceApi::Anthropic).await {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
+    let request = match <MessagesRequest as serde::Deserialize>::deserialize(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ErrorResponse::invalid_request(&e.to_string()),
+            );
+        }
     };
-    execute_messages_request(state, headers, request, DownstreamProtocol::anthropic()).await
+    execute(
+        state,
+        headers,
+        generation,
+        Inbound::Messages(Box::new(request), Some(raw)),
+        DownstreamProtocol::anthropic(),
+    )
+    .await
 }
 
-pub(crate) async fn execute_messages_request(
+pub(crate) async fn execute(
     state: AppState,
     headers: HeaderMap,
-    request: MessagesRequest,
+    generation: u64,
+    mut input: Inbound,
     protocol: DownstreamProtocol,
 ) -> Response {
     let start = std::time::Instant::now();
-    let (observability_enabled, observability_idle_gap_ms, raw_api_payloads, stream_config) = {
-        let settings = state.settings.read().await;
-        (
-            settings.observability.enabled,
-            settings.observability.idle_gap_ms,
-            settings.log.raw_api_payloads,
-            StreamResponseConfig::from_settings(&settings),
-        )
-    };
+    let request_id = Uuid::new_v4().to_string();
+    let stream = input.stream();
+    let native = input.protocol() == Protocol::Responses;
     state.metrics.record_request();
-
-    let request = attach_virtual_context_metadata(
-        attach_client_session_metadata(request, &headers),
-        &headers,
-    );
-
-    // Concurrency limiting
     let request_permit = match acquire_request_permit(&state, start, &protocol).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
+        Ok(p) => p,
+        Err(r) => return r,
     };
-
-    let resolved = resolve_upstream_request(&state, &request).await;
-
-    log_resolved_request(&request, &resolved);
-    if raw_api_payloads && let Ok(payload) = serde_json::to_value(&request) {
-        aisub2api_providers::log_raw_api_payload(
-            "downstream_request",
-            &resolved.provider_id,
-            "/v1/messages",
-            None,
-            &payload,
-        );
-    }
-
-    // --- Concurrent request deduplication ---
-    // Compute a hash of the full request to identify identical inflight requests.
-    let protocol_headers = anthropic_messages_request_headers(&headers, &resolved.provider_type);
-    let request_hash = compute_request_hash(&resolved.request, &protocol_headers);
-
-    let broadcast_tx = match register_or_subscribe_inflight_request(&state, request_hash).await {
-        InflightRegistration::Leader(sender) => sender,
-        InflightRegistration::Follower(receiver) => {
-            let response = if request.stream {
-                join_inflight_stream(
-                    receiver,
-                    StreamPermits {
-                        _request: request_permit,
-                        _provider: None,
-                    },
-                    stream_config,
-                    protocol.clone(),
-                )
-            } else {
-                join_inflight_non_stream(receiver, request_permit, &protocol).await
-            };
-            state
-                .metrics
-                .record_latency(start.elapsed().as_millis() as u64);
-            return response;
+    let settings = {
+        let snapshot = state.settings.read().await;
+        if generation != state.generation.load(std::sync::atomic::Ordering::Acquire) {
+            record_request_error(&state, start);
+            return protocol_error_response(
+                &protocol,
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ErrorResponse::api_error("routing configuration changed while waiting"),
+            );
+        }
+        snapshot.clone()
+    };
+    let mut stream_config = stream_limits(&settings);
+    let intent = match &input {
+        Inbound::Messages(m, _) => request_intent(m),
+        Inbound::Chat(b) | Inbound::Responses(b) => {
+            b.pointer("/metadata/intent").and_then(Value::as_str)
         }
     };
-
-    // Get or create provider — lock is released after obtaining the Arc
-    let provider = match get_provider(&state, &resolved.provider_id).await {
-        Ok(provider) => provider,
+    let model = settings.resolve_model_with_intent(input.model(), intent);
+    let provider_id = model.provider_id.clone();
+    let config = settings.providers.get(&provider_id);
+    stream_config.marker_mode = model
+        .reasoning_marker_mode
+        .or_else(|| config.map(|c| c.reasoning_markers))
+        .unwrap_or_default();
+    let kind = config
+        .map(|c| c.resolve_type(&provider_id))
+        .unwrap_or_else(|| ProviderType::parse(&provider_id));
+    let provider = match get_provider(&state, &provider_id).await {
+        Ok(p) => p,
         Err(e) => {
-            error!("Provider error: {e}");
-            let _ = broadcast_tx.send(inflight_failure(
-                ProviderError::ServiceUnavailable(e.clone()),
-                e.clone(),
-            ));
-            let _ = broadcast_tx.send(InflightEvent::Done);
-            state.inflight.lock().await.remove(&request_hash);
             record_request_error(&state, start);
             return protocol_error_response(
                 &protocol,
@@ -312,362 +295,233 @@ pub(crate) async fn execute_messages_request(
             );
         }
     };
-
-    if let Err(error) = validate_resolved_request_capabilities(&state, &resolved).await {
-        let message = error.error.message.clone();
-        let _ = broadcast_tx.send(inflight_failure(
-            ProviderError::InvalidRequest(message.clone()),
-            message,
-        ));
-        let _ = broadcast_tx.send(InflightEvent::Done);
-        state.inflight.lock().await.remove(&request_hash);
-        record_request_error(&state, start);
-        return protocol_error_response(&protocol, StatusCode::BAD_REQUEST, &error);
-    }
-
     let provider_permit =
-        match acquire_provider_permit(&state, &resolved.provider_id, start, &protocol).await {
-            Ok(permit) => permit,
-            Err(response) => {
-                let msg = "provider concurrency limit reached";
-                let _ = broadcast_tx.send(inflight_failure(
-                    ProviderError::Overloaded {
-                        message: msg.to_string(),
-                        retry_after: None,
-                    },
-                    msg.to_string(),
-                ));
-                let _ = broadcast_tx.send(InflightEvent::Done);
-                state.inflight.lock().await.remove(&request_hash);
-                return response;
-            }
+        match acquire_provider_permit(&state, &provider_id, start, &protocol).await {
+            Ok(p) => p,
+            Err(r) => return r,
         };
-
-    let provider_setup_ms = start.elapsed().as_millis() as u64;
-    let metrics_context = RequestMetricsContext {
-        provider_id: resolved.provider_id.clone(),
-        model: resolved.request.model.clone(),
-        initiator: resolved.initiator,
-    };
-    let payload_stats = if observability_enabled {
-        request_payload_stats(&resolved.request)
-    } else {
-        RequestPayloadStats::default()
-    };
-    let observer_state = Arc::new(StdMutex::new(RequestObserverState::default()));
-    let provider_observer = Some(provider_request_observer(observer_state.clone()));
-    let upstream_connect_start = std::time::Instant::now();
-
-    // Call provider (registry lock is no longer held)
-    match provider
-        .chat_with_headers(resolved.request, protocol_headers, provider_observer)
-        .await
-    {
-        Ok(stream) => {
-            let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
-            let observability = observability_enabled.then(|| ObservabilityContext {
-                native_chatgpt: false,
-                request_id: format!("{request_hash:016x}"),
-                provider_id: metrics_context.provider_id.clone(),
-                initiator: metrics_context.initiator,
-                model: metrics_context.model.clone(),
-                stream: request.stream,
-                start,
-                provider_setup_ms,
-                upstream_connect_ms,
-                idle_gap_ms: observability_idle_gap_ms,
-                payload_stats,
-                observer_state: observer_state.clone(),
-            });
-            if request.stream {
-                stream_leader_response(
-                    &state,
-                    &metrics_context,
-                    stream,
-                    LeaderResponseContext {
-                        request_hash,
-                        broadcast_tx,
-                        permits: StreamPermits {
-                            _request: request_permit,
-                            _provider: Some(provider_permit),
-                        },
-                        start,
-                        observer_state: observer_state.clone(),
-                        observability,
-                        stream_config,
-                        protocol: protocol.clone(),
-                    },
-                )
-                .await
-            } else {
-                collect_leader_response(
-                    &state,
-                    &metrics_context,
-                    stream,
-                    LeaderResponseContext {
-                        request_hash,
-                        broadcast_tx,
-                        permits: StreamPermits {
-                            _request: request_permit,
-                            _provider: Some(provider_permit),
-                        },
-                        start,
-                        observer_state: observer_state.clone(),
-                        observability,
-                        stream_config,
-                        protocol: protocol.clone(),
-                    },
-                )
-                .await
+    if settings.log.raw_api_payloads {
+        let (path, body) = match &input {
+            Inbound::Messages(m, _) => {
+                ("/v1/messages", serde_json::to_value(m).unwrap_or_default())
             }
-        }
-        Err(e) => {
-            let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
-            let observability = observability_enabled.then(|| ObservabilityContext {
-                native_chatgpt: false,
-                request_id: format!("{request_hash:016x}"),
-                provider_id: metrics_context.provider_id.clone(),
-                initiator: metrics_context.initiator,
-                model: metrics_context.model.clone(),
-                stream: request.stream,
-                start,
-                provider_setup_ms,
-                upstream_connect_ms,
-                idle_gap_ms: observability_idle_gap_ms,
-                payload_stats,
-                observer_state: observer_state.clone(),
-            });
-            handle_provider_error(
-                &state,
-                &metrics_context,
-                e,
-                ProviderErrorResponseContext {
-                    request_hash,
-                    broadcast_tx,
-                    start,
-                    observability,
-                    protocol,
-                },
-            )
-            .await
-        }
-    }
-}
-
-/// Execute a streaming OpenAI Responses request without translating its input
-/// items through the Anthropic Messages representation.
-pub(crate) async fn execute_responses_request(
-    state: AppState,
-    headers: HeaderMap,
-    mut body: Value,
-    downstream_model: String,
-) -> Response {
-    let start = std::time::Instant::now();
-    let protocol = DownstreamProtocol::responses(downstream_model.clone(), serde_json::Map::new());
-    let (observability_enabled, observability_idle_gap_ms, raw_api_payloads, stream_config) = {
-        let settings = state.settings.read().await;
-        (
-            settings.observability.enabled,
-            settings.observability.idle_gap_ms,
-            settings.log.raw_api_payloads,
-            StreamResponseConfig::from_settings(&settings),
-        )
-    };
-    state.metrics.record_request();
-
-    let request_permit = match acquire_request_permit(&state, start, &protocol).await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
-
-    let intent = body
-        .get("metadata")
-        .and_then(|metadata| metadata.get("intent"))
-        .and_then(Value::as_str);
-    let (provider_id, provider_type, upstream_model, alias_reasoning_effort, cache_key) = {
-        let settings = state.settings.read().await;
-        let resolved = settings.resolve_model_with_intent(&downstream_model, intent);
-        let provider_id = resolved.provider_id.clone();
-        let provider_type = settings
-            .providers
-            .get(&provider_id)
-            .map(|config| config.resolve_type(&provider_id))
-            .unwrap_or_else(|| ProviderType::parse(&provider_id));
-        let cache_key =
-            if provider_type == ProviderType::ChatGPT && body.get("prompt_cache_key").is_none() {
-                client_session_id_from_headers(&headers).map(|session| {
-                    aisub2api_providers::chatgpt::native_session_cache_key(
-                        &provider_id,
-                        &settings.server.auth_token,
-                        &session,
-                    )
-                })
-            } else {
-                None
-            };
-        (
-            provider_id,
-            provider_type,
-            resolved.upstream_model.clone(),
-            resolved.reasoning_effort,
-            cache_key,
-        )
-    };
-
-    if !matches!(provider_type, ProviderType::OpenAI | ProviderType::ChatGPT) {
-        record_request_error(&state, start);
-        return protocol_error_response(
-            &protocol,
-            StatusCode::BAD_REQUEST,
-            &ErrorResponse::invalid_request(
-                "selected provider does not support native Responses requests",
-            ),
-        );
-    }
-
-    let request_id = Uuid::new_v4();
-    let request_hash = request_id.as_u128() as u64;
-    if raw_api_payloads {
-        let request_id_str = request_id.to_string();
+            Inbound::Chat(v) => ("/v1/chat/completions", v.clone()),
+            Inbound::Responses(v) => ("/v1/responses", v.clone()),
+        };
         aisub2api_providers::log_raw_api_payload(
             "downstream_request",
             &provider_id,
-            "/v1/responses",
-            Some(&request_id_str),
+            path,
+            Some(&request_id),
             &body,
         );
     }
-
-    if let Some(object) = body.as_object_mut() {
-        object.insert("model".to_string(), Value::String(upstream_model.clone()));
-        if let Some(key) = cache_key {
-            object.insert("prompt_cache_key".into(), Value::String(key));
-        }
-        apply_responses_alias_reasoning_effort(object, alias_reasoning_effort);
-    }
-    let initiator = responses_request_initiator(&headers, &body);
-    info!(
-        initiator,
-        model = %downstream_model,
-        provider = %provider_id,
-        upstream_model = %upstream_model,
-        "Native Responses request resolved"
-    );
-
-    let provider = match get_provider(&state, &provider_id).await {
-        Ok(provider) => provider,
-        Err(error) => {
-            record_request_error(&state, start);
-            return protocol_error_response(
-                &protocol,
-                StatusCode::NOT_FOUND,
-                &ErrorResponse::not_found(&format!("provider not available: {error}")),
+    let (initiator, protocol_headers, payload_stats) = match &mut input {
+        Inbound::Messages(m, _) => {
+            let initiator = resolve_request_initiator(&settings, &provider_id, m);
+            let before = std::mem::replace(&mut m.model, model.upstream_model.clone());
+            configure_messages(m, &headers, &kind);
+            apply_alias_reasoning_effort(m, model.reasoning_effort);
+            apply_reasoning_marker_mode(m, &kind, stream_config.marker_mode);
+            info!(
+                initiator,
+                requested_model = before,
+                provider = provider_id,
+                model = m.model,
+                "Bound Messages route"
             );
+            let stats = if settings.observability.enabled {
+                request_payload_stats(m)
+            } else {
+                Default::default()
+            };
+            (
+                initiator,
+                anthropic_messages_request_headers(&headers, &kind),
+                stats,
+            )
+        }
+        Inbound::Chat(body) | Inbound::Responses(body) => {
+            let initiator = responses_request_initiator(&headers, body);
+            let obj = body.as_object_mut().expect("validated OpenAI document");
+            obj.insert("model".into(), json!(model.upstream_model));
+            if native {
+                apply_responses_alias_reasoning_effort(obj, model.reasoning_effort);
+                if kind == ProviderType::ChatGPT
+                    && !obj.contains_key("prompt_cache_key")
+                    && let Some(id) = client_session_id_from_headers(&headers)
+                {
+                    obj.insert(
+                        "prompt_cache_key".into(),
+                        json!(aisub2api_providers::chatgpt::native_session_cache_key(
+                            &provider_id,
+                            &settings.server.auth_token,
+                            &id
+                        )),
+                    );
+                }
+            } else {
+                if let Some(effort) = model
+                    .reasoning_effort
+                    .and_then(ModelReasoningEffort::request_value)
+                {
+                    obj.insert("reasoning_effort".into(), json!(effort));
+                }
+                if kind == ProviderType::ChatGPT
+                    && let Some(id) = client_session_id_from_headers(&headers)
+                    && let Some(meta) = obj
+                        .entry("metadata")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                {
+                    meta.entry("session_id").or_insert(json!(id));
+                }
+            }
+            let stats = if settings.observability.enabled {
+                responses_payload_stats(body)
+            } else {
+                Default::default()
+            };
+            (
+                initiator,
+                if native {
+                    native_responses_request_headers(&headers)
+                } else {
+                    HeaderMap::new()
+                },
+                stats,
+            )
         }
     };
-    let provider_permit =
-        match acquire_provider_permit(&state, &provider_id, start, &protocol).await {
-            Ok(permit) => permit,
-            Err(response) => return response,
+    // A reload may have retired this binding while the request waited for
+    // a permit. Do not mix a previous route with the next provider instance.
+    if state.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+        record_request_error(&state, start);
+        return protocol_error_response(
+            &protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ErrorResponse::api_error("routing configuration changed before dispatch"),
+        );
+    }
+    let cached_model = state
+        .provider_registry
+        .read()
+        .await
+        .cached_models(&provider_id)
+        .and_then(|models| models.iter().find(|m| m.model_id == input.model()))
+        .cloned();
+    let plan = match ExecutionPlan::bind_with_model(
+        provider.as_ref(),
+        input,
+        protocol_headers,
+        cached_model.as_ref(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            record_request_error(&state, start);
+            return provider_error_for_protocol(&protocol, &e);
+        }
+    };
+    if generation != state.generation.load(std::sync::atomic::Ordering::Acquire) {
+        record_request_error(&state, start);
+        return protocol_error_response(
+            &protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ErrorResponse::api_error("routing configuration changed while planning"),
+        );
+    }
+    let budget_unsupported = kind == ProviderType::ChatGPT
+        && match &plan.payload {
+            Inbound::Messages(m, _) => m.max_tokens.is_some(),
+            Inbound::Responses(b) => b.get("max_output_tokens").is_some(),
+            _ => false,
         };
-
-    let provider_setup_ms = start.elapsed().as_millis() as u64;
-    let metrics_context = RequestMetricsContext {
+    let context = RequestMetricsContext {
         provider_id: provider_id.clone(),
-        model: upstream_model,
+        model: plan.model.clone(),
         initiator,
     };
-    let payload_stats = if observability_enabled {
-        responses_payload_stats(&body)
-    } else {
-        RequestPayloadStats::default()
-    };
-    let observer_state = Arc::new(StdMutex::new(RequestObserverState::default()));
-    let provider_observer = Some(provider_request_observer(observer_state.clone()));
-    let upstream_connect_start = std::time::Instant::now();
-    let (broadcast_tx, _) = broadcast::channel::<InflightEvent>(1);
-    let request = NativeResponsesRequest {
-        body,
-        headers: native_responses_request_headers(&headers),
-    };
-
-    match provider
-        .responses(request, provider_observer)
-        .instrument(tracing::info_span!("native_responses", proxy_request_id = %request_id))
-        .await
-    {
-        Ok(NativeResponsesResponse {
-            headers: upstream_headers,
+    let setup = start.elapsed().as_millis() as u64;
+    let observer_state = Arc::new(StdMutex::new(RequestObserverState {
+        attempts: Some(plan.budget.clone()),
+        ..Default::default()
+    }));
+    let observer = Some(provider_request_observer(observer_state.clone()));
+    let observability = settings
+        .observability
+        .enabled
+        .then(|| ObservabilityContext {
+            native_chatgpt: native && kind == ProviderType::ChatGPT,
+            request_id: request_id.clone(),
+            provider_id,
+            initiator,
+            model: context.model.clone(),
             stream,
-        }) => {
-            let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
-            let observability = observability_enabled.then(|| ObservabilityContext {
-                native_chatgpt: matches!(provider_type, ProviderType::ChatGPT),
-                request_id: request_id.to_string(),
-                provider_id: metrics_context.provider_id.clone(),
-                initiator: metrics_context.initiator,
-                model: metrics_context.model.clone(),
-                stream: true,
-                start,
-                provider_setup_ms,
-                upstream_connect_ms,
-                idle_gap_ms: observability_idle_gap_ms,
-                payload_stats,
-                observer_state: observer_state.clone(),
-            });
-            let mut response = stream_leader_response(
-                &state,
-                &metrics_context,
-                stream,
-                LeaderResponseContext {
-                    request_hash,
-                    broadcast_tx,
-                    permits: StreamPermits {
-                        _request: request_permit,
-                        _provider: Some(provider_permit),
-                    },
-                    start,
-                    observer_state,
-                    observability,
-                    stream_config,
-                    protocol,
-                },
-            )
-            .await;
-            attach_native_responses_headers(&mut response, &upstream_headers);
-            response
-        }
-        Err(error) => {
-            let upstream_connect_ms = upstream_connect_start.elapsed().as_millis() as u64;
-            let observability = observability_enabled.then(|| ObservabilityContext {
-                native_chatgpt: matches!(provider_type, ProviderType::ChatGPT),
-                request_id: request_id.to_string(),
-                provider_id: metrics_context.provider_id.clone(),
-                initiator: metrics_context.initiator,
-                model: metrics_context.model.clone(),
-                stream: true,
-                start,
-                provider_setup_ms,
-                upstream_connect_ms,
-                idle_gap_ms: observability_idle_gap_ms,
-                payload_stats,
-                observer_state,
-            });
-            handle_provider_error(
-                &state,
-                &metrics_context,
-                error,
-                ProviderErrorResponseContext {
-                    request_hash,
-                    broadcast_tx,
-                    start,
-                    observability,
-                    protocol,
-                },
-            )
-            .await
-        }
+            start,
+            provider_setup_ms: setup,
+            upstream_connect_ms: 0,
+            idle_gap_ms: settings.observability.idle_gap_ms,
+            payload_stats,
+            observer_state: observer_state.clone(),
+        });
+    let mut settlement = Settlement::new(&state, &context, start, observer_state, observability);
+    let connect = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        stream_config
+            .overall_timeout
+            .saturating_sub(start.elapsed()),
+        plan.execute(provider.as_ref(), observer)
+            .instrument(tracing::info_span!("inference",proxy_request_id=%request_id)),
+    )
+    .await
+    .unwrap_or(Err(ProviderError::Timeout));
+    stream_config.overall_timeout = stream_config
+        .overall_timeout
+        .saturating_sub(start.elapsed());
+    if let Some(obs) = &mut settlement.observability {
+        obs.upstream_connect_ms = connect.elapsed().as_millis() as u64;
     }
+    let upstream = match result {
+        Ok(v) => v,
+        Err(error) => {
+            error!("Provider error: {error}");
+            settlement
+                .finish(
+                    "provider_error",
+                    provider_error_kind(&error),
+                    error.upstream_metadata().cloned(),
+                    Some(error.to_string()),
+                )
+                .await;
+            return provider_error_for_protocol(&protocol, &error);
+        }
+    };
+    let delivery = DeliveryContext {
+        permits: StreamPermits {
+            _request: request_permit,
+            _provider: Some(provider_permit),
+        },
+        settlement,
+        stream_config,
+        protocol,
+    };
+    let mut response = if stream {
+        stream_response(&state, &context, upstream.stream, delivery).await
+    } else {
+        collect_response(&state, &context, upstream.stream, delivery).await
+    };
+    if native {
+        attach_native_responses_headers(&mut response, &upstream.headers)
+    }
+    if budget_unsupported {
+        response.headers_mut().insert(
+            "x-aisub2api-output-limit",
+            HeaderValue::from_static("not-enforced"),
+        );
+    }
+    response
 }
 
 fn apply_responses_alias_reasoning_effort(
@@ -813,266 +667,8 @@ fn responses_payload_stats(body: &Value) -> RequestPayloadStats {
     stats
 }
 
-struct ResolvedUpstreamRequest {
-    provider_id: String,
-    provider_type: ProviderType,
-    upstream_model: String,
-    initiator: &'static str,
-    request: MessagesRequest,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct RequestFeatures {
-    streaming: bool,
-    system_prompt: bool,
-    tools: bool,
-    tool_choice: bool,
-    thinking: bool,
-    reasoning_effort: bool,
-    vision: bool,
-    sampling: bool,
-    stop_sequences: bool,
-    prompt_cache_key: bool,
-    fast_mode: bool,
-    structured_outputs: bool,
-    strict_tools: bool,
-    token_efficient_tools: bool,
-    context_management: bool,
-}
-
-impl RequestFeatures {
-    fn from_request(request: &MessagesRequest) -> Self {
-        Self {
-            streaming: request.stream,
-            system_prompt: request.system.is_some(),
-            tools: request
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.is_empty()),
-            tool_choice: request.tool_choice.is_some(),
-            thinking: request.thinking.is_some(),
-            reasoning_effort: request.extra.contains_key("reasoning_effort")
-                || request
-                    .extra
-                    .get("output_config")
-                    .is_some_and(|config| config.get("effort").is_some()),
-            vision: request_uses_vision(request),
-            sampling: request.temperature.is_some()
-                || request.top_p.is_some()
-                || request.top_k.is_some(),
-            stop_sequences: request
-                .stop_sequences
-                .as_ref()
-                .is_some_and(|sequences| !sequences.is_empty()),
-            prompt_cache_key: request.extra.contains_key("prompt_cache_key"),
-            fast_mode: request.extra.contains_key("service_tier")
-                || request.extra.contains_key("fast_mode"),
-            structured_outputs: request
-                .extra
-                .get("output_config")
-                .is_some_and(|config| config.get("format").is_some())
-                || request.extra.contains_key("response_format"),
-            strict_tools: request.extra.get("strict_tools").and_then(Value::as_bool) == Some(true),
-            token_efficient_tools: request.extra.contains_key("token_efficient_tools"),
-            context_management: request.extra.contains_key("context_management"),
-        }
-    }
-}
-
-fn request_uses_vision(request: &MessagesRequest) -> bool {
-    request
-        .messages
-        .iter()
-        .any(|message| match &message.content {
-            MessageContent::Blocks(blocks) => blocks.iter().any(content_is_image),
-            MessageContent::Text(_) => false,
-        })
-}
-
-fn content_is_image(content: &Content) -> bool {
-    match content {
-        Content::Unknown(value) => value.get("type").and_then(Value::as_str) == Some("image"),
-        _ => false,
-    }
-}
-
-fn validate_request_capabilities(
-    provider_id: &str,
-    model: &str,
-    capabilities: &ModelCapabilities,
-    features: &RequestFeatures,
-) -> Result<(), ErrorResponse> {
-    reject_unsupported(
-        provider_id,
-        model,
-        "streaming",
-        features.streaming,
-        capabilities.features.streaming,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "system prompt",
-        features.system_prompt,
-        capabilities.features.system_prompt,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "tools",
-        features.tools,
-        capabilities.features.tools,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "tool_choice",
-        features.tool_choice,
-        capabilities.features.tool_choice,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "thinking",
-        features.thinking,
-        capabilities.features.thinking,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "reasoning_effort",
-        features.reasoning_effort,
-        capabilities.features.reasoning_effort,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "prompt cache key",
-        features.prompt_cache_key,
-        prompt_cache_state(capabilities),
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "fast mode",
-        features.fast_mode,
-        capabilities.quality.fast_mode,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "structured outputs",
-        features.structured_outputs,
-        capabilities.quality.structured_outputs,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "strict tools",
-        features.strict_tools,
-        capabilities.quality.strict_tools,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "token-efficient tools",
-        features.token_efficient_tools,
-        capabilities.quality.token_efficient_tools,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "context management",
-        features.context_management,
-        context_management_state(capabilities),
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "vision input",
-        features.vision,
-        capabilities.modalities.input.image,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "sampling parameters",
-        features.sampling,
-        capabilities.features.sampling,
-    )?;
-    reject_unsupported(
-        provider_id,
-        model,
-        "stop_sequences",
-        features.stop_sequences,
-        capabilities.features.stop_sequences,
-    )
-}
-
-fn prompt_cache_state(capabilities: &ModelCapabilities) -> CapabilityState {
-    if capabilities.quality.prompt_cache.state == CapabilityState::Unknown {
-        capabilities.features.prompt_cache
-    } else {
-        capabilities.quality.prompt_cache.state
-    }
-}
-
-fn context_management_state(capabilities: &ModelCapabilities) -> CapabilityState {
-    match (
-        capabilities
-            .quality
-            .context_management
-            .thinking_preservation,
-        capabilities.quality.context_management.tool_result_clearing,
-    ) {
-        (CapabilityState::Unsupported, _) | (_, CapabilityState::Unsupported) => {
-            CapabilityState::Unsupported
-        }
-        (CapabilityState::Supported, CapabilityState::Supported) => CapabilityState::Supported,
-        _ => CapabilityState::Unknown,
-    }
-}
-
-fn reject_unsupported(
-    provider_id: &str,
-    model: &str,
-    feature: &str,
-    requested: bool,
-    state: CapabilityState,
-) -> Result<(), ErrorResponse> {
-    if requested && state == CapabilityState::Unsupported {
-        return Err(ErrorResponse::invalid_request(&format!(
-            "model {model} via provider {provider_id} does not support {feature}"
-        )));
-    }
-    Ok(())
-}
-
-async fn validate_resolved_request_capabilities(
-    state: &AppState,
-    resolved: &ResolvedUpstreamRequest,
-) -> Result<(), ErrorResponse> {
-    let features = RequestFeatures::from_request(&resolved.request);
-    let registry = state.provider_registry.read().await;
-    let Some(model) = registry
-        .cached_models(&resolved.provider_id)
-        .and_then(|models| {
-            models
-                .iter()
-                .find(|model| model.model_id == resolved.upstream_model)
-        })
-    else {
-        return Ok(());
-    };
-
-    validate_request_capabilities(
-        &resolved.provider_id,
-        &resolved.upstream_model,
-        &model.capabilities,
-        &features,
-    )
-}
-
+#[cfg(test)]
+use aisub2api_engine::capability::{RequestFeatures, validate_request_capabilities};
 #[derive(Clone)]
 struct RequestMetricsContext {
     provider_id: String,
@@ -1098,11 +694,9 @@ struct ObservabilityContext {
 
 #[derive(Debug, Clone, Default)]
 struct RequestObserverState {
+    attempts: Option<aisub2api_engine::retry::UpstreamRetryBudget>,
+    attempt_count: Option<u64>,
     submitted_body_bytes: u64,
-    prompt_too_long_retries: u64,
-    prompt_too_long_original_body_bytes: u64,
-    prompt_too_long_shrunk_body_bytes: u64,
-    prompt_too_long_dropped_items: u64,
     stream_usage: TokenUsage,
     request_metadata: ProviderRequestMetadata,
 }
@@ -1110,21 +704,6 @@ struct RequestObserverState {
 impl RequestObserverState {
     fn record(&mut self, event: &ProviderRequestObserverEvent) {
         match event.event {
-            ProviderRequestObserverEventKind::PromptTooLongRetry
-            | ProviderRequestObserverEventKind::PromptTooLongRetryExhausted
-            | ProviderRequestObserverEventKind::PromptTooLongRetryUnshrinkable => {
-                self.prompt_too_long_retries = self
-                    .prompt_too_long_retries
-                    .max(event.prompt_too_long_retries);
-                self.prompt_too_long_original_body_bytes = self
-                    .prompt_too_long_original_body_bytes
-                    .max(event.original_body_bytes);
-                self.prompt_too_long_shrunk_body_bytes = self
-                    .prompt_too_long_shrunk_body_bytes
-                    .max(event.shrunk_body_bytes);
-                self.prompt_too_long_dropped_items =
-                    self.prompt_too_long_dropped_items.max(event.dropped_items);
-            }
             ProviderRequestObserverEventKind::StreamMetadata => {
                 if let Some(usage) = event
                     .stream_metadata
@@ -1265,7 +844,7 @@ impl BeforeContentGaps {
         if matches!(
             event_type,
             "response.output_item.added" | "response.output_item.done"
-        ) && let Some(NativeProviderEvent::OpenAiResponses(native)) = event.native_event()
+        ) && let Some(native) = event.response()
             && let Some(item_type) = native.data["item"]["type"].as_str()
         {
             self.last.push('/');
@@ -1300,7 +879,7 @@ impl BeforeContentGaps {
 }
 
 fn native_response_has_content(event: &ProviderEvent) -> bool {
-    let Some(NativeProviderEvent::OpenAiResponses(native)) = event.native_event() else {
+    let Some(native) = event.response() else {
         return false;
     };
     let data = &native.data;
@@ -1389,6 +968,7 @@ fn build_observability_event(
         stream_duration_ms: timing.stream_duration_ms,
         first_event_ms: timing.first_event_ms,
         first_content_ms: timing.first_content_ms,
+        upstream_attempts: observer_state.attempt_count,
         upstream_submitted_body_bytes: context
             .native_chatgpt
             .then_some(observer_state.submitted_body_bytes),
@@ -1426,10 +1006,11 @@ fn build_observability_event(
         context_compressible_history: observer_state.request_metadata.context_compressible_history,
         context_local_blocked: observer_state.request_metadata.context_local_blocked,
         context_upstream_overflow: observer_state.request_metadata.context_upstream_overflow,
-        prompt_too_long_retries: observer_state.prompt_too_long_retries,
-        prompt_too_long_original_body_bytes: observer_state.prompt_too_long_original_body_bytes,
-        prompt_too_long_shrunk_body_bytes: observer_state.prompt_too_long_shrunk_body_bytes,
-        prompt_too_long_dropped_items: observer_state.prompt_too_long_dropped_items,
+        // Keep historical SQLite columns readable. This engine never shrinks a request.
+        prompt_too_long_retries: 0,
+        prompt_too_long_original_body_bytes: 0,
+        prompt_too_long_shrunk_body_bytes: 0,
+        prompt_too_long_dropped_items: 0,
         request_messages: context.payload_stats.messages,
         request_content_blocks: context.payload_stats.content_blocks,
         request_tool_results: context.payload_stats.tool_results,
@@ -1579,89 +1160,12 @@ fn json_text_bytes(value: &Value) -> u64 {
     }
 }
 
-fn log_resolved_request(original_request: &MessagesRequest, resolved: &ResolvedUpstreamRequest) {
-    if openai_compatible_reasoning_log(&resolved.provider_type) {
-        let info = openai_request_log_info(&resolved.request);
-        if let Some(reasoning_effort) = info.reasoning_effort {
-            if info.thinking_type.is_some() || info.thinking_budget_tokens.is_some() {
-                info!(
-                    "Request: initiator={} model={} → {}/{} reasoning_effort={} reasoning_source={} thinking_type={} thinking_budget_tokens={}",
-                    resolved.initiator,
-                    original_request.model,
-                    resolved.provider_id,
-                    info.model,
-                    reasoning_effort,
-                    info.reasoning_source,
-                    info.thinking_type.as_deref().unwrap_or("unset"),
-                    info.thinking_budget_tokens
-                        .map(|tokens| tokens.to_string())
-                        .unwrap_or_else(|| "unset".to_string())
-                );
-                return;
-            }
-            info!(
-                "Request: initiator={} model={} → {}/{} reasoning_effort={} reasoning_source={}",
-                resolved.initiator,
-                original_request.model,
-                resolved.provider_id,
-                info.model,
-                reasoning_effort,
-                info.reasoning_source
-            );
-            return;
-        }
-    }
-
-    info!(
-        "Request: initiator={} model={} → {}/{}",
-        resolved.initiator, original_request.model, resolved.provider_id, resolved.upstream_model
-    );
-}
-
-fn openai_compatible_reasoning_log(provider_type: &ProviderType) -> bool {
-    matches!(
-        provider_type,
-        ProviderType::OpenAI
-            | ProviderType::ChatGPT
-            | ProviderType::OpenRouter
-            | ProviderType::Google
-            | ProviderType::Custom(_)
-    )
-}
-
-async fn resolve_upstream_request(
-    state: &AppState,
-    request: &MessagesRequest,
-) -> ResolvedUpstreamRequest {
-    let settings = state.settings.read().await;
-    let intent = request_intent(request);
-    let resolved_model = settings.resolve_model_with_intent(&request.model, intent);
-    let provider_id = resolved_model.provider_id.clone();
-    let upstream_model = resolved_model.upstream_model.clone();
-    let provider_config = settings.providers.get(&provider_id);
-    let provider_type = provider_config
-        .map(|config| config.resolve_type(&provider_id))
-        .unwrap_or_else(|| ProviderType::parse(&provider_id));
-    let reasoning_marker_mode = resolved_model
-        .reasoning_marker_mode
-        .or_else(|| provider_config.map(|config| config.reasoning_markers))
-        .unwrap_or_default();
-    let initiator = resolve_request_initiator(&settings, &provider_id, request);
-
-    let mut request = request.clone();
-    request.model = upstream_model.clone();
-    if provider_type != ProviderType::ChatGPT {
+fn configure_messages(request: &mut MessagesRequest, headers: &HeaderMap, provider: &ProviderType) {
+    if provider == &ProviderType::ChatGPT {
+        attach_client_session_metadata(request, headers);
+        attach_virtual_context_metadata(request, headers);
+    } else {
         request.extra.remove(VIRTUAL_CONTEXT_1M_EXTRA_KEY);
-    }
-    apply_alias_reasoning_effort(&mut request, resolved_model.reasoning_effort);
-    apply_reasoning_marker_mode(&mut request, &provider_type, reasoning_marker_mode);
-
-    ResolvedUpstreamRequest {
-        provider_id,
-        provider_type,
-        upstream_model,
-        initiator,
-        request,
     }
 }
 
@@ -1704,7 +1208,6 @@ fn openai_compatible_marker_mode(provider_type: &ProviderType) -> bool {
     matches!(
         provider_type,
         ProviderType::OpenAI
-            | ProviderType::Copilot
             | ProviderType::ChatGPT
             | ProviderType::OpenRouter
             | ProviderType::Google
@@ -1720,15 +1223,7 @@ fn resolve_request_initiator(
     let agent_marking_enabled = settings
         .providers
         .get(provider_id)
-        .map(|config| match config.resolve_type(provider_id) {
-            ProviderType::Copilot => config
-                .copilot
-                .as_ref()
-                .is_none_or(|copilot| copilot.enable_agent_marking),
-            ProviderType::ChatGPT => true,
-            _ => false,
-        })
-        .unwrap_or(false);
+        .is_some_and(|config| config.resolve_type(provider_id) == ProviderType::ChatGPT);
 
     if agent_marking_enabled && has_subagent_marker(&request.system) {
         "agent"
@@ -1766,26 +1261,17 @@ struct StreamPermits {
     _provider: Option<OwnedSemaphorePermit>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct StreamResponseConfig {
-    heartbeat_interval: Duration,
-    idle_timeout: Duration,
-    overall_timeout: Duration,
-    tool_use_terminal_timeout: Duration,
-    max_non_stream_response_bytes: u64,
-}
-
-impl StreamResponseConfig {
-    fn from_settings(settings: &aisub2api_config::Settings) -> Self {
-        Self {
-            heartbeat_interval: seconds_duration(settings.server.sse_heartbeat_interval_seconds),
-            idle_timeout: seconds_duration(settings.server.stream_idle_timeout_seconds),
-            overall_timeout: seconds_duration(settings.server.stream_overall_timeout_seconds),
-            tool_use_terminal_timeout: seconds_duration(
-                settings.server.tool_use_terminal_timeout_seconds,
-            ),
-            max_non_stream_response_bytes: settings.limits.max_non_stream_response_bytes,
-        }
+fn stream_limits(settings: &aisub2api_config::Settings) -> StreamResponseConfig {
+    StreamResponseConfig {
+        marker_mode: Default::default(),
+        heartbeat_interval: seconds_duration(settings.server.sse_heartbeat_interval_seconds),
+        idle_timeout: seconds_duration(settings.server.stream_idle_timeout_seconds),
+        overall_timeout: seconds_duration(settings.server.stream_overall_timeout_seconds),
+        tool_use_terminal_timeout: seconds_duration(
+            settings.server.tool_use_terminal_timeout_seconds,
+        ),
+        max_non_stream_response_bytes: settings.limits.max_non_stream_response_bytes,
+        max_retained_state_bytes: settings.limits.max_retained_state_bytes,
     }
 }
 
@@ -1793,13 +1279,9 @@ fn seconds_duration(seconds: u64) -> Duration {
     Duration::from_secs(seconds.max(1))
 }
 
-struct LeaderResponseContext {
-    request_hash: u64,
-    broadcast_tx: broadcast::Sender<InflightEvent>,
+struct DeliveryContext {
     permits: StreamPermits,
-    start: std::time::Instant,
-    observer_state: Arc<StdMutex<RequestObserverState>>,
-    observability: Option<ObservabilityContext>,
+    settlement: Settlement,
     stream_config: StreamResponseConfig,
     protocol: DownstreamProtocol,
 }
@@ -1899,113 +1381,6 @@ async fn acquire_provider_permit(
     }
 }
 
-enum InflightRegistration {
-    Leader(broadcast::Sender<InflightEvent>),
-    Follower(broadcast::Receiver<InflightEvent>),
-}
-
-fn inflight_failure(error: ProviderError, message: String) -> InflightEvent {
-    InflightEvent::Error(InflightFailure { error, message })
-}
-
-async fn register_or_subscribe_inflight_request(
-    state: &AppState,
-    request_hash: u64,
-) -> InflightRegistration {
-    let mut inflight = state.inflight.lock().await;
-    if let Some(sender) = inflight.get(&request_hash) {
-        let receiver = sender.subscribe();
-        debug!("Dedup: joining existing inflight request (hash={request_hash:016x})");
-        return InflightRegistration::Follower(receiver);
-    }
-
-    let (sender, _) = broadcast::channel::<InflightEvent>(256);
-    inflight.insert(request_hash, sender.clone());
-    debug!("Dedup: registered new inflight request (hash={request_hash:016x})");
-    InflightRegistration::Leader(sender)
-}
-
-fn join_inflight_stream(
-    mut receiver: broadcast::Receiver<InflightEvent>,
-    permits: StreamPermits,
-    stream_config: StreamResponseConfig,
-    protocol: DownstreamProtocol,
-) -> Response {
-    let (tx, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(64);
-    tokio::spawn(async move {
-        let _permits = permits;
-        let mut encoder = protocol.stream_encoder();
-        let mut heartbeat = tokio::time::interval(stream_config.heartbeat_interval);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        loop {
-            tokio::select! {
-                _ = tx.closed() => break,
-                event = receiver.recv() => {
-                    match event {
-                        Ok(InflightEvent::Event(event)) => {
-                            if try_send_stream_frames(&tx, encoder.encode_event(&event)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(InflightEvent::Done) | Err(broadcast::error::RecvError::Closed) => {
-                            let _ = try_send_stream_frames(&tx, encoder.finish());
-                            break;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            let frames = encoder.encode_error(format!(
-                                "duplicate request stream fell behind and missed {skipped} event(s); please retry"
-                            ));
-                            let _ = try_send_stream_frames(&tx, frames);
-                            break;
-                        }
-                        Ok(InflightEvent::Error(failure)) => {
-                            let frames = encoder.encode_provider_error(&failure.error, failure.message);
-                            let _ = try_send_stream_frames(&tx, frames);
-                            break;
-                        }
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    if try_send_stream_frames(&tx, vec![SSE_HEARTBEAT_FRAME.to_vec()]).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    sse_body_response(body)
-}
-
-async fn join_inflight_non_stream(
-    mut receiver: broadcast::Receiver<InflightEvent>,
-    _request_permit: OwnedSemaphorePermit,
-    protocol: &DownstreamProtocol,
-) -> Response {
-    let mut events = Vec::new();
-    loop {
-        match receiver.recv().await {
-            Ok(InflightEvent::Event(event)) => events.push(event),
-            Ok(InflightEvent::Done) | Err(broadcast::error::RecvError::Closed) => break,
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                return protocol_error_response(
-                    protocol,
-                    StatusCode::BAD_GATEWAY,
-                    &ErrorResponse::api_error(&format!(
-                        "duplicate request stream fell behind and missed {skipped} event(s); please retry"
-                    )),
-                );
-            }
-            Ok(InflightEvent::Error(failure)) => {
-                return provider_error_for_protocol(protocol, &failure.error);
-            }
-        }
-    }
-
-    protocol.non_stream_response(events)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamSendError {
     Full,
@@ -2035,694 +1410,327 @@ fn try_send_stream_frames(
     })
 }
 
-async fn stream_leader_response(
+async fn stream_response(
     state: &AppState,
     request: &RequestMetricsContext,
-    mut stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
-    context: LeaderResponseContext,
+    stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
+    context: DeliveryContext,
 ) -> Response {
-    let LeaderResponseContext {
-        request_hash,
-        broadcast_tx,
-        permits,
-        start,
-        observer_state,
-        observability,
-        stream_config,
-        protocol,
-    } = context;
-    let (sender, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(64);
-
-    let metrics = state.metrics.clone();
-    let health_state = state.clone();
-    let provider_id = request.provider_id.clone();
-    let initiator = request.initiator;
-    let model_name = request.model.clone();
-    let inflight_map = state.inflight.clone();
-    let request_id = Uuid::new_v4().to_string();
-    metrics
-        .register_active_stream(
-            request_id.clone(),
-            provider_id.clone(),
-            initiator.to_string(),
-            model_name.clone(),
-        )
-        .await;
+    let (sender, body) = tokio::sync::mpsc::channel(64);
+    let state = state.clone();
+    let request = request.clone();
     tokio::spawn(async move {
-        let _permits = permits;
-        let mut encoder = protocol.stream_encoder();
-        let task_start = std::time::Instant::now();
-        let mut timing = ObservabilityTiming::default();
-        let mut before_content_gaps = BeforeContentGaps::default();
-        let mut usage = TokenUsage::default();
-        let mut had_error = false;
-        let mut downstream_backpressure = false;
-        let mut terminal_reason = "completed";
-        let mut last_error = None;
-        let mut last_error_metadata = None;
-        let mut leader_tx_open = true;
-        let mut heartbeat = tokio::time::interval(stream_config.heartbeat_interval);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        let mut idle_deadline = Box::pin(tokio::time::sleep(stream_config.idle_timeout));
-        let mut overall_deadline = Box::pin(tokio::time::sleep(stream_config.overall_timeout));
-        let mut tool_use_deadline =
-            Box::pin(tokio::time::sleep(stream_config.tool_use_terminal_timeout));
-        let mut tool_use_pending = false;
-
-        loop {
-            tokio::select! {
-                _ = sender.closed(), if leader_tx_open => {
-                    leader_tx_open = false;
-                    terminal_reason = "client_disconnected";
-                    if broadcast_tx.receiver_count() == 0 {
-                        break;
-                    }
-                }
-                _ = broadcast_tx.closed(), if !leader_tx_open => break,
-                event_result = stream.next() => {
-                    let Some(event_result) = event_result else {
-                        if tool_use_pending {
-                            let error_message = "upstream stream ended before tool_use reached message_stop".to_string();
-                            warn!(
-                                request_id = %request_id,
-                                provider_id = %provider_id,
-                                model = %model_name,
-                                "tool_use stream ended without terminal event"
-                            );
-                            had_error = true;
-                            terminal_reason = "tool_use_missing_terminal_event";
-                            last_error = Some(error_message.clone());
-                            let _ = broadcast_tx.send(inflight_failure(ProviderError::Timeout, error_message.clone()));
-                            if leader_tx_open {
-                                let frames = encoder.encode_error(error_message);
-                                if try_send_stream_frames(&sender, frames).is_err() {
-                                    leader_tx_open = false;
-                                }
-                            }
-                        }
-                        break;
-                    };
-                    idle_deadline
-                        .as_mut()
-                        .reset(TokioInstant::now() + stream_config.idle_timeout);
-                    match event_result {
-                        Ok(event) => {
-                            let now = std::time::Instant::now();
-                            if let Some(context) = &observability {
-                                timing.record_event(context.start, now, context.idle_gap_ms);
-                            }
-                            for normalized in event.normalized_events() {
-                                extract_usage_from_event(&normalized.data, &mut usage);
-                            }
-                            if let Some(metadata) = native_response_failure_metadata(&event) {
-                                had_error = true;
-                                terminal_reason = "response_failed";
-                                last_error = Some(metadata.message.clone().unwrap_or_else(|| "upstream response failed".into()));
-                                last_error_metadata = Some(metadata);
-                                tool_use_pending = false;
-                            }
-                            if provider_event_starts_tool_use(&event) {
-                                tool_use_pending = true;
-                                tool_use_deadline.as_mut().reset(
-                                    TokioInstant::now() + stream_config.tool_use_terminal_timeout,
-                                );
-                            } else if provider_event_finishes_message(&event) {
-                                tool_use_pending = false;
-                            } else if tool_use_pending {
-                                tool_use_deadline.as_mut().reset(
-                                    TokioInstant::now() + stream_config.tool_use_terminal_timeout,
-                                );
-                            }
-                            let event_type = provider_event_type(&event);
-                            let before_content = observability.as_ref().filter(|ctx|
-                                ctx.native_chatgpt && leader_tx_open && timing.first_content_ms.is_none()
-                            );
-                            if before_content.is_some() {
-                                before_content_gaps.record(&event_type, &event, timing.last_event_gap_ms);
-                            }
-                            metrics
-                                .update_active_stream(
-                                    &request_id,
-                                    event_type,
-                                    tool_use_pending,
-                                )
-                                .await;
-                            let frames = if leader_tx_open {
-                                encoder.encode_event(&event)
-                            } else {
-                                Vec::new()
-                            };
-                            let first_content = before_content.filter(|_|
-                                !frames.is_empty() && native_response_has_content(&event)
-                            );
-                            let _ = broadcast_tx.send(InflightEvent::Event(event));
-                            if leader_tx_open
-                                && let Err(send_error) = try_send_stream_frames(&sender, frames)
-                            {
-                                leader_tx_open = false;
-                                downstream_backpressure = matches!(send_error, StreamSendError::Full);
-                                terminal_reason = match send_error {
-                                    StreamSendError::Full => "downstream_backpressure",
-                                    StreamSendError::Closed => "client_disconnected",
-                                };
-                            } else if let Some(ctx) = first_content {
-                                let first_content_ms = start.elapsed().as_millis() as u64;
-                                timing.first_content_ms = Some(first_content_ms);
-                                if let Some(first_event_ms) = timing.first_event_ms {
-                                    before_content_gaps.log_if_slow(&ctx.request_id, &ctx.model, first_event_ms, first_content_ms);
-                                }
-                            }
-                            if !leader_tx_open && broadcast_tx.receiver_count() == 0 {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let error_message = e.to_string();
-                            error!(
-                                provider_id = %provider_id,
-                                model = %model_name,
-                                error = %error_message,
-                                "stream error from provider"
-                            );
-                            had_error = true;
-                            terminal_reason = "stream_error";
-                            last_error = Some(error_message.clone());
-                            last_error_metadata = e.upstream_metadata().cloned();
-                            let frames = encoder.encode_provider_error(&e, error_message.clone());
-                            let _ = broadcast_tx.send(inflight_failure(e, error_message.clone()));
-                            if leader_tx_open {
-                                let _ = try_send_stream_frames(&sender, frames);
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ = heartbeat.tick(), if leader_tx_open => {
-                    if let Err(send_error) = try_send_stream_frames(
-                        &sender,
-                        vec![SSE_HEARTBEAT_FRAME.to_vec()],
-                    ) {
-                        leader_tx_open = false;
-                        downstream_backpressure = matches!(send_error, StreamSendError::Full);
-                        terminal_reason = match send_error {
-                            StreamSendError::Full => "downstream_backpressure",
-                            StreamSendError::Closed => "client_disconnected",
-                        };
-                    }
-                    if !leader_tx_open && broadcast_tx.receiver_count() == 0 {
-                        break;
-                    }
-                }
-                _ = &mut idle_deadline => {
-                    let error_message = format!(
-                        "upstream stream idle for {}s",
-                        stream_config.idle_timeout.as_secs()
-                    );
-                    warn!(
-                        request_id = %request_id,
-                        provider_id = %provider_id,
-                        model = %model_name,
-                        timeout_seconds = stream_config.idle_timeout.as_secs(),
-                        "stream idle watchdog fired"
-                    );
-                    had_error = true;
-                    terminal_reason = "stream_idle_timeout";
-                    last_error = Some(error_message.clone());
-                    let _ = broadcast_tx.send(inflight_failure(ProviderError::Timeout, error_message.clone()));
-                    if leader_tx_open {
-                        let frames = encoder.encode_error(error_message);
-                        let _ = try_send_stream_frames(&sender, frames);
-                    }
-                    break;
-                }
-                _ = &mut tool_use_deadline, if tool_use_pending => {
-                    let error_message = format!(
-                        "tool_use stream did not reach message_stop within {}",
-                        format_timeout_duration(stream_config.tool_use_terminal_timeout)
-                    );
-                    warn!(
-                        request_id = %request_id,
-                        provider_id = %provider_id,
-                        model = %model_name,
-                        timeout_seconds = stream_config.tool_use_terminal_timeout.as_secs(),
-                        "tool_use terminal watchdog fired"
-                    );
-                    had_error = true;
-                    terminal_reason = "tool_use_terminal_timeout";
-                    last_error = Some(error_message.clone());
-                    let _ = broadcast_tx.send(inflight_failure(ProviderError::Timeout, error_message.clone()));
-                    if leader_tx_open {
-                        let frames = encoder.encode_error(error_message);
-                        let _ = try_send_stream_frames(&sender, frames);
-                    }
-                    break;
-                }
-                _ = &mut overall_deadline => {
-                    let error_message = format!(
-                        "upstream stream exceeded overall timeout of {}s",
-                        stream_config.overall_timeout.as_secs()
-                    );
-                    warn!(
-                        request_id = %request_id,
-                        provider_id = %provider_id,
-                        model = %model_name,
-                        timeout_seconds = stream_config.overall_timeout.as_secs(),
-                        "stream overall watchdog fired"
-                    );
-                    had_error = true;
-                    terminal_reason = "stream_overall_timeout";
-                    last_error = Some(error_message.clone());
-                    let _ = broadcast_tx.send(inflight_failure(ProviderError::Timeout, error_message.clone()));
-                    if leader_tx_open {
-                        let frames = encoder.encode_error(error_message);
-                        let _ = try_send_stream_frames(&sender, frames);
-                    }
-                    break;
-                }
-            }
-        }
-        if !had_error && leader_tx_open {
-            let frames = encoder.finish();
-            if let Err(send_error) = try_send_stream_frames(&sender, frames) {
-                downstream_backpressure = matches!(send_error, StreamSendError::Full);
-                terminal_reason = match send_error {
-                    StreamSendError::Full => "downstream_backpressure",
-                    StreamSendError::Closed => "client_disconnected",
-                };
-            }
-        }
-        let _ = broadcast_tx.send(InflightEvent::Done);
-        inflight_map.lock().await.remove(&request_hash);
-        metrics.remove_active_stream(&request_id).await;
-        timing.stream_duration_ms = task_start.elapsed().as_millis() as u64;
-        let latency_ms = start.elapsed().as_millis() as u64;
-        let is_error = had_error || downstream_backpressure;
-        if is_error {
-            metrics.record_error();
-        }
-        if let Some(error) = last_error {
-            health_state
-                .record_provider_error_with_metadata(
-                    &provider_id,
-                    &error,
-                    last_error_metadata.clone(),
-                )
-                .await;
-        } else if !downstream_backpressure {
-            health_state.record_provider_success(&provider_id).await;
-        }
-        merge_observer_usage(&observer_state, &mut usage);
-        metrics.record_latency(latency_ms);
-        metrics
-            .record_completed_request(CompletedUsageRecord {
-                provider: &provider_id,
-                initiator,
-                model: &model_name,
-                usage: &usage,
-                is_error,
-                latency_ms,
-                terminal_reason,
-                error_kind: if had_error {
-                    "stream"
-                } else if downstream_backpressure {
-                    "downstream_backpressure"
-                } else {
-                    ""
-                },
-            })
-            .await;
-        if let Some(context) = observability {
-            metrics
-                .record_observability(
-                    build_observability_event(
-                        context,
-                        timing,
-                        is_error,
-                        terminal_reason,
-                        last_error_metadata.as_ref(),
-                    ),
-                    true,
-                )
-                .await;
-        }
+        deliver(&state, &request, stream, context, Some(sender)).await;
     });
-
     sse_body_response(body)
 }
 
-struct NonStreamFailureContext<'a> {
-    state: &'a AppState,
-    request: &'a RequestMetricsContext,
-    request_hash: u64,
-    broadcast_tx: &'a broadcast::Sender<InflightEvent>,
-    start: std::time::Instant,
-    stream_start: std::time::Instant,
-    observer_state: &'a Arc<StdMutex<RequestObserverState>>,
-    observability: Option<ObservabilityContext>,
-    protocol: &'a DownstreamProtocol,
-}
-
-struct NonStreamFailure {
-    error: ProviderError,
-    message: String,
-    terminal_reason: &'static str,
-}
-
-async fn finish_non_stream_failure(
-    context: NonStreamFailureContext<'_>,
-    mut timing: ObservabilityTiming,
-    mut usage: TokenUsage,
-    failure: NonStreamFailure,
+async fn collect_response(
+    state: &AppState,
+    request: &RequestMetricsContext,
+    stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
+    context: DeliveryContext,
 ) -> Response {
-    let NonStreamFailureContext {
-        state,
-        request,
-        request_hash,
-        broadcast_tx,
-        start,
-        stream_start,
-        observer_state,
-        observability,
+    deliver(state, request, stream, context, None)
+        .await
+        .expect("buffered delivery returns an HTTP response")
+}
+
+type FrameSender = tokio::sync::mpsc::Sender<Result<Vec<u8>, Infallible>>;
+
+/// One execution and one settlement for buffered and incremental responses.
+/// Only HTTP delivery and observability belong to this adapter.
+async fn deliver(
+    state: &AppState,
+    request: &RequestMetricsContext,
+    stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
+    context: DeliveryContext,
+    sender: Option<FrameSender>,
+) -> Option<Response> {
+    let DeliveryContext {
+        permits: _permits,
+        mut settlement,
+        stream_config,
         protocol,
     } = context;
-    let NonStreamFailure {
-        error,
-        message,
-        terminal_reason,
-    } = failure;
-    let response = provider_error_for_protocol(protocol, &error);
-    let _ = broadcast_tx.send(inflight_failure(error.clone(), message.clone()));
-    let _ = broadcast_tx.send(InflightEvent::Done);
-    state.inflight.lock().await.remove(&request_hash);
-    state
-        .record_provider_error_with_metadata(
-            &request.provider_id,
-            &message,
-            error.upstream_metadata().cloned(),
-        )
-        .await;
-
-    let latency_ms = start.elapsed().as_millis() as u64;
-    state.metrics.record_error();
-    state.metrics.record_latency(latency_ms);
-    merge_observer_usage(observer_state, &mut usage);
-    state
-        .metrics
-        .record_completed_request(CompletedUsageRecord {
-            provider: &request.provider_id,
-            initiator: request.initiator,
-            model: &request.model,
-            usage: &usage,
-            is_error: true,
-            latency_ms,
-            terminal_reason,
-            error_kind: provider_error_kind(&error),
-        })
-        .await;
-    if let Some(context) = observability {
-        timing.stream_duration_ms = stream_start.elapsed().as_millis() as u64;
-        state
-            .metrics
-            .record_observability(
-                build_observability_event(
-                    context,
-                    timing,
-                    true,
-                    terminal_reason,
-                    error.upstream_metadata(),
-                ),
-                true,
+    let start = settlement.start;
+    let observability = &settlement.observability;
+    let task_start = std::time::Instant::now();
+    let request_id = observability
+        .as_ref()
+        .map(|ctx| ctx.request_id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let metrics = &state.metrics;
+    let provider_id = &request.provider_id;
+    if sender.is_some() {
+        metrics
+            .register_active_stream(
+                request_id.clone(),
+                provider_id.clone(),
+                request.initiator.to_owned(),
+                request.model.clone(),
             )
             .await;
+    }
+    let mut engine = Execution::new(stream, protocol.target(), stream_config, sender.is_none());
+    let usage = &mut settlement.usage;
+    let timing = &mut settlement.timing;
+    let mut gaps = BeforeContentGaps::default();
+    let mut encoder = protocol.stream_encoder();
+    let mut buffered = Vec::new();
+    let mut failure = None;
+    let mut metadata = None;
+    let mut closed = None;
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + stream_config.heartbeat_interval,
+        stream_config.heartbeat_interval,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let result = if let Some(tx) = &sender {
+            tokio::select! {
+                biased;
+                _=tx.closed()=>{closed=Some(StreamSendError::Closed);break;},
+                r=engine.next_frame()=>r,
+                _=heartbeat.tick()=>{
+                    if let Err(e)=try_send_stream_frames(tx,vec![SSE_HEARTBEAT_FRAME.to_vec()]){closed=Some(e);break}
+                    continue;
+                },
+            }
+        } else {
+            engine.next_frame().await
+        };
+        merge_provider_usage_metadata(engine.usage(), usage);
+        let event = match result {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                if let Some(tx) = &sender {
+                    closed = try_send_stream_frames(tx, encoder.finish()).err();
+                }
+                break;
+            }
+            Err(err) => {
+                if let Some(tx) = &sender {
+                    let _ = try_send_stream_frames(
+                        tx,
+                        encoder.encode_provider_error(&err.error, &err.message),
+                    );
+                }
+                failure = Some(err);
+                break;
+            }
+        };
+        let name = sse_event_type(event.event());
+        if let Some(ctx) = &observability {
+            timing.record_event(ctx.start, std::time::Instant::now(), ctx.idle_gap_ms);
+        }
+        if let Some(m) = native_response_failure_metadata(&event) {
+            metadata = Some(m);
+        }
+        if let Some(tx) = &sender {
+            metrics
+                .update_active_stream(&request_id, name.clone(), engine.tool_pending())
+                .await;
+            let before = observability
+                .as_ref()
+                .is_some_and(|ctx| ctx.native_chatgpt && timing.first_content_ms.is_none());
+            if before {
+                gaps.record(&name, &event, timing.last_event_gap_ms);
+            }
+            let frames = encoder.encode_event(&event);
+            let content = before && !frames.is_empty() && native_response_has_content(&event);
+            if let Err(error) = try_send_stream_frames(tx, frames) {
+                closed = Some(error);
+                break;
+            }
+            if encoder.failed() {
+                break;
+            }
+            if content {
+                let ms = start.elapsed().as_millis() as u64;
+                timing.first_content_ms = Some(ms);
+                if let Some(first) = timing.first_event_ms {
+                    gaps.log_if_slow(&request_id, &request.model, first, ms);
+                }
+            }
+        } else {
+            buffered.push(event)
+        }
+    }
+    let outcome = engine.outcome();
+    drop(engine);
+    let response = if sender.is_some() {
+        metrics.remove_active_stream(&request_id).await;
+        None
+    } else if let Some(err) = &failure {
+        Some(provider_error_for_protocol(&protocol, &err.error))
+    } else {
+        Some(protocol.non_stream_response(buffered))
+    };
+    let (terminal_reason, error_kind) = if let Some(err) = &failure {
+        metadata = err.error.upstream_metadata().cloned();
+        (
+            if err.reason == "stream_error" {
+                provider_stream_error_terminal_reason(&err.error)
+            } else {
+                err.reason
+            },
+            provider_error_kind(&err.error),
+        )
+    } else if let Some(e) = closed {
+        match e {
+            StreamSendError::Closed => ("client_disconnected", ""),
+            StreamSendError::Full => ("downstream_backpressure", "downstream_backpressure"),
+        }
+    } else if outcome == Some(Outcome::Failed) || metadata.is_some() {
+        ("response_failed", "stream")
+    } else if response.as_ref().is_some_and(|r| !r.status().is_success()) || encoder.failed() {
+        ("projection_error", "projection")
+    } else if outcome == Some(Outcome::Incomplete) {
+        ("incomplete", "")
+    } else {
+        ("completed", "")
+    };
+    timing.stream_duration_ms = task_start.elapsed().as_millis() as u64;
+    let message = failure
+        .as_ref()
+        .map(|e| e.message.clone())
+        .or_else(|| metadata.as_ref()?.message.clone());
+    let receipt = settlement
+        .observer_state
+        .lock()
+        .expect("request state")
+        .attempts
+        .as_ref()
+        .map(|b| b.delivery.clone());
+    settlement
+        .finish(terminal_reason, error_kind, metadata, message)
+        .await;
+    if terminal_reason == "completed"
+        && outcome == Some(Outcome::Completed)
+        && sender.as_ref().is_none_or(|tx| !tx.is_closed())
+        && let Some(receipt) = receipt
+    {
+        receipt.commit();
     }
     response
 }
 
-async fn collect_leader_response(
-    state: &AppState,
-    request: &RequestMetricsContext,
-    mut stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
-    context: LeaderResponseContext,
-) -> Response {
-    let LeaderResponseContext {
-        request_hash,
-        broadcast_tx,
-        permits: _permits,
-        start,
-        observer_state,
-        observability,
-        stream_config,
-        protocol,
-    } = context;
-    let stream_start = std::time::Instant::now();
-    let mut timing = ObservabilityTiming::default();
-    let mut events = Vec::new();
-    let mut retained_response_bytes = 0_u64;
-    let mut usage = TokenUsage::default();
-    let mut idle_deadline = Box::pin(tokio::time::sleep(stream_config.idle_timeout));
-    let mut overall_deadline = Box::pin(tokio::time::sleep(stream_config.overall_timeout));
-    let mut tool_use_deadline =
-        Box::pin(tokio::time::sleep(stream_config.tool_use_terminal_timeout));
-    let mut tool_use_pending = false;
-
-    loop {
-        let failure = tokio::select! {
-            event_result = stream.next() => {
-                match event_result {
-                    None if tool_use_pending => {
-                        Some((
-                            ProviderError::Timeout,
-                            "upstream stream ended before tool_use reached message_stop".to_string(),
-                            "tool_use_missing_terminal_event",
-                        ))
-                    }
-                    None => None,
-                    Some(Ok(event)) => {
-                        idle_deadline
-                            .as_mut()
-                            .reset(TokioInstant::now() + stream_config.idle_timeout);
-                        if let Some(context) = &observability {
-                            timing.record_event(
-                                context.start,
-                                std::time::Instant::now(),
-                                context.idle_gap_ms,
-                            );
-                        }
-                        for normalized in event.normalized_events() {
-                            extract_usage_from_event(&normalized.data, &mut usage);
-                        }
-                        if provider_event_starts_tool_use(&event) {
-                            tool_use_pending = true;
-                            tool_use_deadline.as_mut().reset(
-                                TokioInstant::now() + stream_config.tool_use_terminal_timeout,
-                            );
-                        } else if provider_event_finishes_message(&event) {
-                            tool_use_pending = false;
-                        } else if tool_use_pending {
-                            tool_use_deadline.as_mut().reset(
-                                TokioInstant::now() + stream_config.tool_use_terminal_timeout,
-                            );
-                        }
-                        let event_size = event.retained_size_bytes();
-                        let next_retained_size = event_size.and_then(|event_size| {
-                            retained_response_bytes.checked_add(event_size)
-                        });
-                        if next_retained_size.is_none_or(|size| {
-                            size > stream_config.max_non_stream_response_bytes
-                        }) {
-                            let limit = stream_config.max_non_stream_response_bytes;
-                            let error = ProviderError::ResponseTooLarge(format!(
-                                "non-stream response exceeds configured limit of {limit} bytes"
-                            ));
-                            let message = error.to_string();
-                            warn!(
-                                provider_id = %request.provider_id,
-                                model = %request.model,
-                                limit_bytes = limit,
-                                "non-stream response budget exceeded"
-                            );
-                            Some((error, message, "response_too_large"))
-                        } else {
-                            retained_response_bytes = next_retained_size.unwrap();
-                            let _ = broadcast_tx.send(InflightEvent::Event(event.clone()));
-                            events.push(event);
-                            continue;
-                        }
-                    }
-                    Some(Err(error)) => {
-                        let terminal_reason = provider_stream_error_terminal_reason(&error);
-                        let error_message = error.to_string();
-                        Some((error, error_message, terminal_reason))
-                    }
-                }
-            }
-            _ = &mut idle_deadline => {
-                let error_message = format!(
-                    "upstream stream idle for {}s",
-                    stream_config.idle_timeout.as_secs()
-                );
-                warn!(
-                    provider_id = %request.provider_id,
-                    model = %request.model,
-                    timeout_seconds = stream_config.idle_timeout.as_secs(),
-                    "non-stream idle watchdog fired"
-                );
-                Some((ProviderError::Timeout, error_message, "stream_idle_timeout"))
-            }
-            _ = &mut tool_use_deadline, if tool_use_pending => {
-                let error_message = format!(
-                    "tool_use stream did not reach message_stop within {}",
-                    format_timeout_duration(stream_config.tool_use_terminal_timeout)
-                );
-                warn!(
-                    provider_id = %request.provider_id,
-                    model = %request.model,
-                    timeout_seconds = stream_config.tool_use_terminal_timeout.as_secs(),
-                    "non-stream tool_use terminal watchdog fired"
-                );
-                Some((ProviderError::Timeout, error_message, "tool_use_terminal_timeout"))
-            }
-            _ = &mut overall_deadline => {
-                let error_message = format!(
-                    "upstream stream exceeded overall timeout of {}s",
-                    stream_config.overall_timeout.as_secs()
-                );
-                warn!(
-                    provider_id = %request.provider_id,
-                    model = %request.model,
-                    timeout_seconds = stream_config.overall_timeout.as_secs(),
-                    "non-stream overall watchdog fired"
-                );
-                Some((ProviderError::Timeout, error_message, "stream_overall_timeout"))
-            }
-        };
-
-        let Some((error, error_message, terminal_reason)) = failure else {
-            break;
-        };
-        return finish_non_stream_failure(
-            NonStreamFailureContext {
-                state,
-                request,
-                request_hash,
-                broadcast_tx: &broadcast_tx,
-                start,
-                stream_start,
-                observer_state: &observer_state,
-                observability,
-                protocol: &protocol,
-            },
-            timing,
-            usage,
-            NonStreamFailure {
-                error,
-                message: error_message,
-                terminal_reason,
-            },
-        )
-        .await;
-    }
-
-    let _ = broadcast_tx.send(InflightEvent::Done);
-    state.inflight.lock().await.remove(&request_hash);
-
-    let latency_ms = start.elapsed().as_millis() as u64;
-    merge_observer_usage(&observer_state, &mut usage);
-    state
-        .metrics
-        .record_completed_request(CompletedUsageRecord {
-            provider: &request.provider_id,
-            initiator: request.initiator,
-            model: &request.model,
-            usage: &usage,
-            is_error: false,
-            latency_ms,
-            terminal_reason: "completed",
-            error_kind: "",
-        })
-        .await;
-
-    state.record_provider_success(&request.provider_id).await;
-    state.metrics.record_latency(latency_ms);
-    if let Some(context) = observability {
-        timing.stream_duration_ms = stream_start.elapsed().as_millis() as u64;
-        state
-            .metrics
-            .record_observability(
-                build_observability_event(context, timing, false, "completed", None),
-                true,
-            )
-            .await;
-    }
-    protocol.non_stream_response(events)
-}
-
-struct ProviderErrorResponseContext {
-    request_hash: u64,
-    broadcast_tx: broadcast::Sender<InflightEvent>,
+/// Owns the only right to settle a bound request, from dispatch through
+/// delivery. Dropping a handler cancels the transport immediately. Accounting
+/// runs independently so a disconnect during an await cannot split the record.
+struct Settlement {
+    owner: Option<(AppState, RequestMetricsContext)>,
+    observer_state: Arc<StdMutex<RequestObserverState>>,
     start: std::time::Instant,
     observability: Option<ObservabilityContext>,
-    protocol: DownstreamProtocol,
+    usage: TokenUsage,
+    timing: ObservabilityTiming,
 }
-
-async fn handle_provider_error(
-    state: &AppState,
-    request: &RequestMetricsContext,
-    error: ProviderError,
-    context: ProviderErrorResponseContext,
-) -> Response {
-    let ProviderErrorResponseContext {
-        request_hash,
-        broadcast_tx,
-        start,
-        observability,
-        protocol,
-    } = context;
-    let _ = broadcast_tx.send(inflight_failure(error.clone(), error.to_string()));
-    let _ = broadcast_tx.send(InflightEvent::Done);
-    state.inflight.lock().await.remove(&request_hash);
-
-    error!("Provider error: {error}");
-    state
-        .record_provider_error_with_metadata(
-            &request.provider_id,
-            &error.to_string(),
-            error.upstream_metadata().cloned(),
-        )
-        .await;
-    state.metrics.record_error();
-    let latency_ms = start.elapsed().as_millis() as u64;
-    state.metrics.record_latency(latency_ms);
-    state
-        .metrics
-        .record_completed_request(CompletedUsageRecord {
-            provider: &request.provider_id,
-            initiator: request.initiator,
-            model: &request.model,
-            usage: &TokenUsage::default(),
-            is_error: true,
-            latency_ms,
-            terminal_reason: "provider_error",
-            error_kind: provider_error_kind(&error),
-        })
-        .await;
-    if let Some(context) = observability {
-        state
-            .metrics
-            .record_observability(
-                build_observability_event(
-                    context,
-                    ObservabilityTiming::default(),
-                    true,
-                    "provider_error",
-                    error.upstream_metadata(),
-                ),
-                true,
-            )
-            .await;
+impl Settlement {
+    fn new(
+        state: &AppState,
+        request: &RequestMetricsContext,
+        start: std::time::Instant,
+        observer_state: Arc<StdMutex<RequestObserverState>>,
+        observability: Option<ObservabilityContext>,
+    ) -> Self {
+        Self {
+            owner: Some((state.clone(), request.clone())),
+            observer_state,
+            start,
+            observability,
+            usage: Default::default(),
+            timing: Default::default(),
+        }
     }
-    provider_error_for_protocol(&protocol, &error)
+    async fn finish(
+        mut self,
+        reason: &'static str,
+        kind: &'static str,
+        metadata: Option<UpstreamErrorMetadata>,
+        message: Option<String>,
+    ) {
+        if let Err(err) = self.submit(reason, kind, metadata, message).await {
+            error!("Request settlement failed: {err}")
+        }
+    }
+    fn submit(
+        &mut self,
+        terminal_reason: &'static str,
+        error_kind: &'static str,
+        metadata: Option<UpstreamErrorMetadata>,
+        message: Option<String>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (state, request) = self.owner.take().expect("settled once");
+        // Detach the attempt ledger even when a live transport still holds
+        // its observer callback. Only the owner of delivery can confirm it.
+        if let Ok(mut obs) = self.observer_state.lock() {
+            obs.attempt_count = obs.attempts.take().map(|b| b.attempt_count() as u64);
+        }
+        let observability = self.observability.take();
+        let timing = std::mem::take(&mut self.timing);
+        let mut usage = std::mem::take(&mut self.usage);
+        merge_observer_usage(&self.observer_state, &mut usage);
+        let latency_ms = self.start.elapsed().as_millis() as u64;
+        let is_error = !error_kind.is_empty();
+        tokio::spawn(async move {
+            let metrics = &state.metrics;
+            if is_error {
+                metrics.record_error();
+            }
+            if !matches!(
+                terminal_reason,
+                "client_disconnected" | "downstream_backpressure"
+            ) {
+                if is_error {
+                    state
+                        .record_provider_error_with_metadata(
+                            &request.provider_id,
+                            message.as_deref().unwrap_or(terminal_reason),
+                            metadata.clone(),
+                        )
+                        .await;
+                } else {
+                    state.record_provider_success(&request.provider_id).await;
+                }
+            }
+            metrics.record_latency(latency_ms);
+            metrics
+                .record_completed_request(CompletedUsageRecord {
+                    provider: &request.provider_id,
+                    initiator: request.initiator,
+                    model: &request.model,
+                    usage: &usage,
+                    is_error,
+                    latency_ms,
+                    terminal_reason,
+                    error_kind,
+                })
+                .await;
+            if let Some(ctx) = observability {
+                metrics
+                    .record_observability(
+                        build_observability_event(
+                            ctx,
+                            timing,
+                            is_error,
+                            terminal_reason,
+                            metadata.as_ref(),
+                        ),
+                        true,
+                    )
+                    .await;
+            }
+        })
+    }
+}
+impl Drop for Settlement {
+    fn drop(&mut self) {
+        if self.owner.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.submit("client_disconnected", "", None, None));
+        }
+    }
 }
 
 fn provider_error_for_protocol(protocol: &DownstreamProtocol, error: &ProviderError) -> Response {
@@ -2752,21 +1760,31 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Value> {
     let registry = state.provider_registry.read().await;
     let models = registry.all_cached_models_with_provider();
 
-    let data: Vec<Value> = models
-        .iter()
-        .map(|(provider_id, m)| {
-            json!({
-                "id": m.model_id,
-                "object": "model",
-                "provider": provider_id,
-                "qualified_id": format!("{provider_id}/{}", m.model_id),
-                "vendor": m.vendor,
-                "is_chat_default": m.is_chat_default,
-                "supported_endpoints": m.capabilities.endpoints.supported_paths(),
-                "capabilities": m.capabilities,
-            })
+    let entries: Vec<_> = models
+        .into_iter()
+        .map(|(id, m)| {
+            let provider = registry.get(&id);
+            (id, m, provider)
         })
         .collect();
+    drop(registry);
+    let mut data = Vec::with_capacity(entries.len());
+    for (provider_id, m, provider) in entries {
+        let paths = if let Some(p) = &provider {
+            p.endpoints(&m.model_id).await.public_paths()
+        } else {
+            Vec::new()
+        };
+        data.push(json!({
+            "id":m.model_id,"object":"model","provider":provider_id,
+            "qualified_id":format!("{provider_id}/{}",m.model_id),
+            "catalog_source":if provider.as_ref().is_none_or(|p|p.catalog_is_fallback()){"fallback"}else{"provider"},
+            "vendor":m.vendor,"is_chat_default":m.is_chat_default,
+            "supported_endpoints":paths,
+            "upstream_endpoints":m.capabilities.endpoints.supported_paths(),
+            "capabilities":m.capabilities,
+        }));
+    }
 
     Json(json!({
         "data": data,
@@ -3034,29 +2052,6 @@ fn stream_api_error_event(message: impl Into<String>) -> SseEvent {
     }
 }
 
-fn sse_event_starts_tool_use(event: &SseEvent) -> bool {
-    event.event == "content_block_start"
-        && event.data["content_block"]["type"].as_str() == Some("tool_use")
-}
-
-fn provider_event_starts_tool_use(event: &ProviderEvent) -> bool {
-    event
-        .normalized_events()
-        .iter()
-        .any(sse_event_starts_tool_use)
-}
-
-fn sse_event_finishes_message(event: &SseEvent) -> bool {
-    event.event == "message_stop" || event.data["type"].as_str() == Some("message_stop")
-}
-
-fn provider_event_finishes_message(event: &ProviderEvent) -> bool {
-    event
-        .normalized_events()
-        .iter()
-        .any(sse_event_finishes_message)
-}
-
 fn sse_event_type(event: &SseEvent) -> String {
     event
         .data
@@ -3067,32 +2062,9 @@ fn sse_event_type(event: &SseEvent) -> String {
         .to_string()
 }
 
-fn provider_event_type(event: &ProviderEvent) -> String {
-    match event.native_event() {
-        Some(aisub2api_providers::NativeProviderEvent::OpenAiResponses(event)) => {
-            sse_event_type(event)
-        }
-        None => event
-            .normalized_events()
-            .last()
-            .map(sse_event_type)
-            .unwrap_or_else(|| "unknown".to_string()),
-    }
-}
-
 fn native_response_failure_metadata(event: &ProviderEvent) -> Option<UpstreamErrorMetadata> {
-    let aisub2api_providers::NativeProviderEvent::OpenAiResponses(event) = event.native_event()?;
-    aisub2api_providers::native_responses_failure_metadata(&event.data)
+    aisub2api_providers::native_responses_failure_metadata(&event.response()?.data)
 }
-
-fn format_timeout_duration(duration: Duration) -> String {
-    if duration.as_millis().is_multiple_of(1000) {
-        format!("{}s", duration.as_secs())
-    } else {
-        format!("{}ms", duration.as_millis())
-    }
-}
-
 fn overloaded_status() -> StatusCode {
     StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -3325,42 +2297,12 @@ fn mask_toml_keys(toml_str: &str) -> String {
     result
 }
 
-/// Extract token usage from a streaming SSE event.
+#[cfg(test)]
 fn extract_usage_from_event(data: &Value, usage: &mut TokenUsage) {
-    if let Some(message) = data.get("message")
-        && let Some(u) = message.get("usage")
-    {
-        update_usage_snapshot(u, usage);
-    }
-
-    if let Some(u) = data.get("usage") {
-        update_usage_snapshot(u, usage);
-    }
-}
-
-fn update_usage_snapshot(u: &Value, usage: &mut TokenUsage) {
-    if let Some(v) = u.get("input_tokens").and_then(|v| v.as_u64()) {
-        usage.input_tokens = usage.input_tokens.max(v);
-    }
-    if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
-        usage.output_tokens = usage.output_tokens.max(v);
-    }
-    if let Some(v) = u
-        .get("reasoning_output_tokens")
-        .or_else(|| u.get("reasoning_tokens"))
-        .and_then(|v| v.as_u64())
-    {
-        usage.reasoning_output_tokens = usage.reasoning_output_tokens.max(v);
-    }
-    if let Some(v) = u
-        .get("cache_creation_input_tokens")
-        .and_then(|v| v.as_u64())
-    {
-        usage.cache_creation_input_tokens = usage.cache_creation_input_tokens.max(v);
-    }
-    if let Some(v) = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
-        usage.cache_read_input_tokens = usage.cache_read_input_tokens.max(v);
-    }
+    let mut upstream = ProviderUsageMetadata::default();
+    upstream.observe_messages(&data["message"]["usage"]);
+    upstream.observe_messages(&data["usage"]);
+    merge_provider_usage_metadata(&upstream, usage);
 }
 
 fn merge_observer_usage(state: &Arc<StdMutex<RequestObserverState>>, usage: &mut TokenUsage) {
@@ -3397,35 +2339,6 @@ fn merge_usage_snapshot(snapshot: &TokenUsage, usage: &mut TokenUsage) {
         .max(snapshot.cache_read_input_tokens);
 }
 
-/// Compute a hash of the request for deduplication purposes.
-/// Protocol negotiation is part of request identity: requests with different
-/// beta features or API versions must not share an upstream response.
-fn compute_request_hash(request: &MessagesRequest, protocol_headers: &HeaderMap) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    let mut writer = HashWriter(&mut hasher);
-    let _ = serde_json::to_writer(&mut writer, request);
-    for name in ["anthropic-beta", "anthropic-version"] {
-        name.hash(&mut hasher);
-        for value in protocol_headers.get_all(name) {
-            value.hash(&mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
-struct HashWriter<'a, H>(&'a mut H);
-
-impl<H: Hasher> io::Write for HashWriter<'_, H> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -3448,7 +2361,6 @@ mod tests {
                 base_url: String::new(),
                 proxy: String::new(),
                 provider_type: Some(provider_type),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -3480,11 +2392,13 @@ mod tests {
 
     fn test_stream_config() -> StreamResponseConfig {
         StreamResponseConfig {
+            marker_mode: Default::default(),
             heartbeat_interval: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(120),
             overall_timeout: Duration::from_secs(600),
             tool_use_terminal_timeout: Duration::from_millis(50),
             max_non_stream_response_bytes: 32 * 1024 * 1024,
+            max_retained_state_bytes: 32 * 1024 * 1024,
         }
     }
 
@@ -3508,14 +2422,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_stream_idle_watchdog_returns_504_and_finishes_followers() {
+    async fn non_stream_idle_watchdog_returns_504() {
         let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
         let request = RequestMetricsContext {
             provider_id: "test".to_string(),
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(16);
         let (_event_tx, event_rx) =
             tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(1);
         let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
@@ -3528,20 +2441,22 @@ mod tests {
             ..test_stream_config()
         };
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0x1111,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config,
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -3549,14 +2464,6 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Error(failure) if failure.message.contains("idle")
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Done
-        ));
         assert_eq!(
             state
                 .metrics
@@ -3574,9 +2481,9 @@ mod tests {
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(16);
         let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(1);
+            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(2);
+        event_tx.send(Ok(SseEvent{event:"message_start".into(),data:json!({"type":"message_start","message":{"type":"message","id":"msg","role":"assistant","content":[]}})}.into())).await.unwrap();
         event_tx
             .send(Ok(SseEvent {
                 event: "content_block_start".to_string(),
@@ -3600,20 +2507,22 @@ mod tests {
             .await
             .unwrap();
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0x2222,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config: test_stream_config(),
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -3621,18 +2530,6 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Event(_)
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Error(failure) if failure.message.contains("ended before tool_use")
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Done
-        ));
     }
 
     #[tokio::test]
@@ -3650,7 +2547,6 @@ mod tests {
                 "delta": {"text": "oversize"}
             }),
         });
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(16);
         let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
             .acquire_owned()
             .await
@@ -3660,20 +2556,22 @@ mod tests {
             ..test_stream_config()
         };
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             futures::stream::iter([Ok(event)]).boxed(),
-            LeaderResponseContext {
-                request_hash: 0x2233,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config,
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -3681,17 +2579,6 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Error(InflightFailure {
-                error: ProviderError::ResponseTooLarge(_),
-                ..
-            })
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Done
-        ));
     }
 
     #[tokio::test]
@@ -3710,7 +2597,6 @@ mod tests {
             }),
         });
         let event_size = event.retained_size_bytes().unwrap();
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(16);
         let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
             .acquire_owned()
             .await
@@ -3720,20 +2606,22 @@ mod tests {
             ..test_stream_config()
         };
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             futures::stream::iter([Ok(event.clone()), Ok(event)]).boxed(),
-            LeaderResponseContext {
-                request_hash: 0x2244,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config,
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -3741,21 +2629,6 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Event(_)
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Error(InflightFailure {
-                error: ProviderError::ResponseTooLarge(_),
-                ..
-            })
-        ));
-        assert!(matches!(
-            follower.recv().await.unwrap(),
-            InflightEvent::Done
-        ));
     }
 
     #[tokio::test]
@@ -3766,9 +2639,9 @@ mod tests {
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, _follower) = broadcast::channel::<InflightEvent>(16);
         let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(1);
+            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(2);
+        event_tx.send(Ok(SseEvent{event:"message_start".into(),data:json!({"type":"message_start","message":{"type":"message","id":"msg","role":"assistant","content":[]}})}.into())).await.unwrap();
         event_tx
             .send(Ok(SseEvent {
                 event: "content_block_start".to_string(),
@@ -3797,20 +2670,22 @@ mod tests {
             ..test_stream_config()
         };
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0x3333,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config,
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -3852,14 +2727,11 @@ mod tests {
             ("response.reasoning_summary_part.added", "", 2_900),
             ("response.output_item.added", "function_call", 100),
         ] {
-            let event = ProviderEvent::openai_responses(
-                SseEvent {
-                    event: kind.into(),
-                    data: json!({"type":kind,"item":{"type":item,"name":"private-name"},
+            let event = ProviderEvent::Responses(SseEvent {
+                event: kind.into(),
+                data: json!({"type":kind,"item":{"type":item,"name":"private-name"},
                              "delta":"private-content"}),
-                },
-                vec![],
-            );
+            });
             gaps.record(kind, &event, gap_ms);
         }
         let buffer = BufferWriter::default();
@@ -3889,9 +2761,10 @@ mod tests {
     #[tokio::test]
     async fn native_first_content_requires_successful_downstream_enqueue() {
         let created = json!({"type":"response.created"});
-        let reasoning = json!({"type":"response.reasoning_text.delta","delta":"thinking"});
-        let empty = json!({"type":"response.output_text.delta","delta":""});
-        let text = json!({"type":"response.output_text.delta","delta":"answer"});
+        let reasoning = json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","delta":"thinking"});
+        let empty =
+            json!({"type":"response.output_text.delta","output_index":1,"item_id":"m","delta":""});
+        let text = json!({"type":"response.output_text.delta","output_index":1,"item_id":"m","delta":"answer"});
         let tool = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"list"}});
         let completed = json!({"type":"response.completed","response":{"status":"completed"}});
         let mut blocked = vec![created.clone(); 64];
@@ -3922,42 +2795,41 @@ mod tests {
                 initiator: "user",
             };
             let stream = futures::stream::iter(events.into_iter().map(|data| {
-                Ok(ProviderEvent::openai_responses(
-                    SseEvent {
-                        event: data["type"].as_str().unwrap().into(),
-                        data,
-                    },
-                    vec![],
-                ))
+                Ok(ProviderEvent::Responses(SseEvent {
+                    event: data["type"].as_str().unwrap().into(),
+                    data,
+                }))
             }))
             .boxed();
-            let response = stream_leader_response(
+            let response = stream_response(
                 &state,
                 &request,
                 stream,
-                LeaderResponseContext {
-                    request_hash: 1,
-                    broadcast_tx: broadcast::channel(1).0,
+                DeliveryContext {
                     permits: StreamPermits {
                         _request: permit,
                         _provider: None,
                     },
-                    start,
-                    observer_state: observer_state.clone(),
-                    observability: Some(ObservabilityContext {
-                        native_chatgpt,
-                        request_id: "test".into(),
-                        provider_id: "test".into(),
-                        initiator: "user",
-                        model: "model".into(),
-                        stream: true,
+                    settlement: Settlement::new(
+                        &state,
+                        &request,
                         start,
-                        provider_setup_ms: 0,
-                        upstream_connect_ms: 0,
-                        idle_gap_ms: 30_000,
-                        payload_stats: Default::default(),
-                        observer_state,
-                    }),
+                        observer_state.clone(),
+                        Some(ObservabilityContext {
+                            native_chatgpt,
+                            request_id: "test".into(),
+                            provider_id: "test".into(),
+                            initiator: "user",
+                            model: "model".into(),
+                            stream: true,
+                            start,
+                            provider_setup_ms: 0,
+                            upstream_connect_ms: 0,
+                            idle_gap_ms: 30_000,
+                            payload_stats: Default::default(),
+                            observer_state,
+                        }),
+                    ),
                     stream_config: test_stream_config(),
                     protocol: DownstreamProtocol::responses("model", Default::default()),
                 },
@@ -3989,47 +2861,48 @@ mod tests {
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, _follower) = broadcast::channel::<InflightEvent>(8);
         let permit = Arc::new(tokio::sync::Semaphore::new(1))
             .acquire_owned()
             .await
             .unwrap();
-        // Represents time already spent routing/connecting before Provider::chat
+        // Represents time already spent routing/connecting before Provider::send
         // returns its stream; no wall-clock sleep is needed for this regression.
         let start = std::time::Instant::now() - Duration::from_millis(500);
-        let stream = futures::stream::iter([Ok(SseEvent {
-            event: "message_stop".to_string(),
-            data: json!({"type":"message_stop"}),
-        }
-        .into())])
+        let stream = futures::stream::iter([
+            json!({"type":"message_start","message":{"type":"message","id":"m","role":"assistant","content":[]}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"})
+        ].into_iter().map(|data|Ok(SseEvent{event:data["type"].as_str().unwrap().into(),data}.into())))
         .boxed();
-        let response = stream_leader_response(
+        let response = stream_response(
             &state,
             &request,
             stream,
-            LeaderResponseContext {
-                request_hash: 0x5050,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: permit,
                     _provider: None,
                 },
-                start,
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: Some(ObservabilityContext {
-                    native_chatgpt: false,
-                    request_id: "latency-fixture".to_string(),
-                    provider_id: "test".to_string(),
-                    initiator: "user",
-                    model: "model".to_string(),
-                    stream: true,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
                     start,
-                    provider_setup_ms: 0,
-                    upstream_connect_ms: 500,
-                    idle_gap_ms: 30_000,
-                    payload_stats: Default::default(),
-                    observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                }),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    Some(ObservabilityContext {
+                        native_chatgpt: false,
+                        request_id: "latency-fixture".to_string(),
+                        provider_id: "test".to_string(),
+                        initiator: "user",
+                        model: "model".to_string(),
+                        stream: true,
+                        start,
+                        provider_setup_ms: 0,
+                        upstream_connect_ms: 500,
+                        idle_gap_ms: 30_000,
+                        payload_stats: Default::default(),
+                        observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
+                    }),
+                ),
                 stream_config: test_stream_config(),
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -4056,7 +2929,6 @@ mod tests {
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, _follower) = broadcast::channel::<InflightEvent>(32);
         let stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
             Duration::from_millis(5),
         ))
@@ -4082,20 +2954,22 @@ mod tests {
             ..test_stream_config()
         };
 
-        let response = collect_leader_response(
+        let response = collect_response(
             &state,
             &request,
             stream,
-            LeaderResponseContext {
-                request_hash: 0x4444,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config,
                 protocol: DownstreamProtocol::anthropic(),
             },
@@ -4414,14 +3288,14 @@ mod tests {
 
     #[test]
     fn client_session_metadata_uses_safe_headers_when_missing() {
-        let request = request_with_system(None);
+        let mut request = request_with_system(None);
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-claude-session-id",
             HeaderValue::from_static("session-123"),
         );
 
-        let request = attach_client_session_metadata(request, &headers);
+        attach_client_session_metadata(&mut request, &headers);
 
         assert_eq!(
             request
@@ -4444,7 +3318,7 @@ mod tests {
             HeaderValue::from_static("header-session"),
         );
 
-        let request = attach_client_session_metadata(request, &headers);
+        attach_client_session_metadata(&mut request, &headers);
 
         assert_eq!(
             request
@@ -4471,7 +3345,7 @@ mod tests {
             HeaderValue::from_static("session-456"),
         );
 
-        let request = attach_client_session_metadata(request, &headers);
+        attach_client_session_metadata(&mut request, &headers);
 
         assert_eq!(
             request
@@ -4488,14 +3362,14 @@ mod tests {
 
     #[test]
     fn claude_context_beta_header_marks_virtual_one_million_request() {
-        let request = request_with_system(None);
+        let mut request = request_with_system(None);
         let mut headers = HeaderMap::new();
         headers.insert(
             "anthropic-beta",
             HeaderValue::from_static("other-beta, context-1m-2025-08-07"),
         );
 
-        let request = attach_virtual_context_metadata(request, &headers);
+        attach_virtual_context_metadata(&mut request, &headers);
 
         assert_eq!(
             request.extra.get(VIRTUAL_CONTEXT_1M_EXTRA_KEY),
@@ -4510,27 +3384,13 @@ mod tests {
             .extra
             .insert(VIRTUAL_CONTEXT_1M_EXTRA_KEY.to_string(), Value::Bool(true));
 
-        let chatgpt = resolve_upstream_request(
-            &AppState::new(settings_with_provider(ProviderType::ChatGPT), None),
-            &request,
-        )
-        .await;
+        configure_messages(&mut request, &HeaderMap::new(), &ProviderType::ChatGPT);
         assert_eq!(
-            chatgpt.request.extra.get(VIRTUAL_CONTEXT_1M_EXTRA_KEY),
+            request.extra.get(VIRTUAL_CONTEXT_1M_EXTRA_KEY),
             Some(&Value::Bool(true))
         );
-
-        let openai = resolve_upstream_request(
-            &AppState::new(settings_with_provider(ProviderType::OpenAI), None),
-            &request,
-        )
-        .await;
-        assert!(
-            !openai
-                .request
-                .extra
-                .contains_key(VIRTUAL_CONTEXT_1M_EXTRA_KEY)
-        );
+        configure_messages(&mut request, &HeaderMap::new(), &ProviderType::OpenAI);
+        assert!(!request.extra.contains_key(VIRTUAL_CONTEXT_1M_EXTRA_KEY));
     }
 
     #[test]
@@ -4577,82 +3437,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_inflight_registration_produces_single_leader() {
-        let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
-        let request_hash = 0xfeed_f00d;
-        let tasks = (0..32)
-            .map(|_| {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    matches!(
-                        register_or_subscribe_inflight_request(&state, request_hash).await,
-                        InflightRegistration::Leader(_)
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let results = futures::future::join_all(tasks).await;
-        let leader_count = results
-            .into_iter()
-            .filter(|result| *result.as_ref().unwrap())
-            .count();
-
-        assert_eq!(leader_count, 1);
-        assert_eq!(state.inflight.lock().await.len(), 1);
-    }
-
-    #[tokio::test]
     async fn responses_disconnect_releases_idle_stream_after_last_consumer() {
-        for with_follower in [false, true] {
+        {
             let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
             let request = RequestMetricsContext {
                 provider_id: "test".to_string(),
                 model: "model".to_string(),
                 initiator: "user",
             };
-            let (broadcast_tx, follower) = broadcast::channel::<InflightEvent>(16);
-            let mut follower = with_follower.then_some(follower);
+
             let (event_tx, event_rx) = tokio::sync::mpsc::channel(2);
             let limiter = Arc::new(tokio::sync::Semaphore::new(1));
-            let response = stream_leader_response(
+            let response = stream_response(
                 &state,
                 &request,
                 tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-                LeaderResponseContext {
-                    request_hash: 0xdead_beef,
-                    broadcast_tx,
+                DeliveryContext {
                     permits: StreamPermits {
                         _request: limiter.clone().acquire_owned().await.unwrap(),
                         _provider: None,
                     },
-                    start: std::time::Instant::now(),
-                    observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                    observability: None,
+                    settlement: Settlement::new(
+                        &state,
+                        &request,
+                        std::time::Instant::now(),
+                        Arc::new(StdMutex::new(RequestObserverState::default())),
+                        None,
+                    ),
                     stream_config: test_stream_config(),
                     protocol: DownstreamProtocol::responses("model", Default::default()),
                 },
             )
             .await;
             drop(response);
-            if let Some(follower) = follower.as_mut() {
-                event_tx
-                    .send(Ok(SseEvent {
-                        event: "content_block_delta".to_string(),
-                        data: json!({"type":"content_block_delta", "delta":{"text":"still here"}}),
-                    }
-                    .into()))
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(2), follower.recv())
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                    InflightEvent::Event(_)
-                ));
-            }
-            drop(follower);
             tokio::time::timeout(Duration::from_secs(2), event_tx.closed())
                 .await
                 .expect("last consumer disconnect must drop the idle provider stream");
@@ -4664,34 +3481,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_follower_disconnect_unsubscribes_without_heartbeat() {
-        let (broadcast_tx, receiver) = broadcast::channel::<InflightEvent>(16);
-        let limiter = Arc::new(tokio::sync::Semaphore::new(1));
-        let response = join_inflight_stream(
-            receiver,
-            StreamPermits {
-                _request: limiter.clone().acquire_owned().await.unwrap(),
-                _provider: None,
-            },
-            test_stream_config(),
-            DownstreamProtocol::responses("model", Default::default()),
-        );
-        drop(response);
-        tokio::time::timeout(Duration::from_secs(2), broadcast_tx.closed())
-            .await
-            .expect("idle follower must unsubscribe when its response is dropped");
-        assert_eq!(limiter.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn stream_leader_continues_for_followers_after_leader_disconnect() {
+    async fn stream_times_out_unfinished_tool_use() {
         let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
         let request = RequestMetricsContext {
             provider_id: "test".to_string(),
             model: "model".to_string(),
             initiator: "user",
         };
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(16);
         let (event_tx, event_rx) =
             tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(2);
         let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
@@ -4699,227 +3495,29 @@ mod tests {
             .await
             .unwrap();
 
-        let response = stream_leader_response(
+        let response = stream_response(
             &state,
             &request,
             tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0xdead_beef,
-                broadcast_tx,
+            DeliveryContext {
                 permits: StreamPermits {
                     _request: request_permit,
                     _provider: None,
                 },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
-                stream_config: test_stream_config(),
-                protocol: DownstreamProtocol::anthropic(),
-            },
-        )
-        .await;
-        drop(response);
-
-        for text in ["first", "second"] {
-            event_tx
-                .send(Ok(SseEvent {
-                    event: String::new(),
-                    data: json!({
-                        "type": "content_block_delta",
-                        "delta": {"text": text}
-                    }),
-                }
-                .into()))
-                .await
-                .unwrap();
-        }
-        drop(event_tx);
-
-        let mut received = Vec::new();
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(1), follower.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            match event {
-                InflightEvent::Event(event) => {
-                    received.push(
-                        event.normalized_events()[0].data["delta"]["text"]
-                            .as_str()
-                            .unwrap()
-                            .to_string(),
-                    );
-                }
-                InflightEvent::Done => break,
-                InflightEvent::Error(failure) => {
-                    panic!("unexpected error event: {}", failure.message)
-                }
-            }
-        }
-
-        assert_eq!(received, ["first", "second"]);
-    }
-
-    #[tokio::test]
-    async fn stream_leader_continues_for_follower_after_downstream_backpressure() {
-        let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
-        let request = RequestMetricsContext {
-            provider_id: "test".to_string(),
-            model: "model".to_string(),
-            initiator: "user",
-        };
-        let (broadcast_tx, mut follower) = broadcast::channel::<InflightEvent>(128);
-        let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(128);
-        let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
-            .acquire_owned()
-            .await
-            .unwrap();
-
-        let response = stream_leader_response(
-            &state,
-            &request,
-            tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0xfeed_beef,
-                broadcast_tx,
-                permits: StreamPermits {
-                    _request: request_permit,
-                    _provider: None,
-                },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
+                settlement: Settlement::new(
+                    &state,
+                    &request,
+                    std::time::Instant::now(),
+                    Arc::new(StdMutex::new(RequestObserverState::default())),
+                    None,
+                ),
                 stream_config: test_stream_config(),
                 protocol: DownstreamProtocol::anthropic(),
             },
         )
         .await;
 
-        for index in 0..70 {
-            event_tx
-                .send(Ok(SseEvent {
-                    event: String::new(),
-                    data: json!({
-                        "type": "content_block_delta",
-                        "delta": {"text": index.to_string()}
-                    }),
-                }
-                .into()))
-                .await
-                .unwrap();
-        }
-        drop(event_tx);
-
-        let mut received = 0;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(1), follower.recv())
-                .await
-                .unwrap()
-                .unwrap()
-            {
-                InflightEvent::Event(_) => received += 1,
-                InflightEvent::Done => break,
-                InflightEvent::Error(failure) => {
-                    panic!("unexpected error event: {}", failure.message)
-                }
-            }
-        }
-
-        assert_eq!(received, 70);
-        to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            state
-                .metrics
-                .errors_total
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn slow_inflight_follower_releases_request_permit() {
-        let (broadcast_tx, receiver) = broadcast::channel::<InflightEvent>(128);
-        let limiter = Arc::new(tokio::sync::Semaphore::new(1));
-        let request_permit = limiter.clone().acquire_owned().await.unwrap();
-        let response = join_inflight_stream(
-            receiver,
-            StreamPermits {
-                _request: request_permit,
-                _provider: None,
-            },
-            test_stream_config(),
-            DownstreamProtocol::anthropic(),
-        );
-
-        let mut follower_closed = false;
-        for index in 0..70 {
-            if broadcast_tx
-                .send(InflightEvent::Event(
-                    SseEvent {
-                        event: String::new(),
-                        data: json!({
-                            "type": "content_block_delta",
-                            "delta": {"text": index.to_string()}
-                        }),
-                    }
-                    .into(),
-                ))
-                .is_err()
-            {
-                follower_closed = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while broadcast_tx.receiver_count() != 0 || limiter.available_permits() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("slow follower should exit and release its request permit");
-        assert!(follower_closed || broadcast_tx.receiver_count() == 0);
-        drop(response);
-    }
-
-    #[tokio::test]
-    async fn stream_leader_times_out_unfinished_tool_use() {
-        let state = AppState::new(settings_with_provider(ProviderType::OpenAI), None);
-        let request = RequestMetricsContext {
-            provider_id: "test".to_string(),
-            model: "model".to_string(),
-            initiator: "user",
-        };
-        let (broadcast_tx, _follower) = broadcast::channel::<InflightEvent>(16);
-        let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<Result<ProviderEvent, ProviderError>>(2);
-        let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
-            .acquire_owned()
-            .await
-            .unwrap();
-
-        let response = stream_leader_response(
-            &state,
-            &request,
-            tokio_stream::wrappers::ReceiverStream::new(event_rx).boxed(),
-            LeaderResponseContext {
-                request_hash: 0xbeef_dead,
-                broadcast_tx,
-                permits: StreamPermits {
-                    _request: request_permit,
-                    _provider: None,
-                },
-                start: std::time::Instant::now(),
-                observer_state: Arc::new(StdMutex::new(RequestObserverState::default())),
-                observability: None,
-                stream_config: test_stream_config(),
-                protocol: DownstreamProtocol::anthropic(),
-            },
-        )
-        .await;
-
+        event_tx.send(Ok(SseEvent{event:"message_start".into(),data:json!({"type":"message_start","message":{"type":"message","id":"msg","role":"assistant","content":[]}})}.into())).await.unwrap();
         event_tx
             .send(Ok(SseEvent {
                 event: "content_block_start".to_string(),
@@ -4957,117 +3555,6 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
-    }
-
-    #[tokio::test]
-    async fn inflight_stream_follower_reports_lagged_broadcast() {
-        let (broadcast_tx, receiver) = broadcast::channel::<InflightEvent>(1);
-        let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
-            .acquire_owned()
-            .await
-            .unwrap();
-        for text in ["first", "second"] {
-            broadcast_tx
-                .send(InflightEvent::Event(
-                    SseEvent {
-                        event: String::new(),
-                        data: json!({
-                            "type": "content_block_delta",
-                            "delta": {"text": text}
-                        }),
-                    }
-                    .into(),
-                ))
-                .unwrap();
-        }
-
-        let response = join_inflight_stream(
-            receiver,
-            StreamPermits {
-                _request: request_permit,
-                _provider: None,
-            },
-            test_stream_config(),
-            DownstreamProtocol::anthropic(),
-        );
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = std::str::from_utf8(&body).unwrap();
-
-        assert!(body.contains("event: error"));
-        assert!(body.contains("missed 1 event"));
-    }
-
-    #[tokio::test]
-    async fn inflight_non_stream_follower_reports_lagged_broadcast() {
-        let (broadcast_tx, receiver) = broadcast::channel::<InflightEvent>(1);
-        let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
-            .acquire_owned()
-            .await
-            .unwrap();
-        for text in ["first", "second"] {
-            broadcast_tx
-                .send(InflightEvent::Event(
-                    SseEvent {
-                        event: String::new(),
-                        data: json!({
-                            "type": "content_block_delta",
-                            "delta": {"text": text}
-                        }),
-                    }
-                    .into(),
-                ))
-                .unwrap();
-        }
-
-        let response =
-            join_inflight_non_stream(receiver, request_permit, &DownstreamProtocol::anthropic())
-                .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("missed 1 event")
-        );
-    }
-
-    #[tokio::test]
-    async fn inflight_non_stream_follower_preserves_response_too_large_mapping() {
-        let protocols = [
-            DownstreamProtocol::anthropic(),
-            DownstreamProtocol::chat_completions("client-model", false),
-            DownstreamProtocol::responses("client-model", Default::default()),
-        ];
-
-        for protocol in protocols {
-            let (broadcast_tx, receiver) = broadcast::channel::<InflightEvent>(4);
-            let request_permit = Arc::new(tokio::sync::Semaphore::new(1))
-                .acquire_owned()
-                .await
-                .unwrap();
-            broadcast_tx
-                .send(inflight_failure(
-                    ProviderError::ResponseTooLarge("response budget exceeded".to_string()),
-                    "upstream response too large: response budget exceeded".to_string(),
-                ))
-                .unwrap();
-            broadcast_tx.send(InflightEvent::Done).unwrap();
-
-            let response = join_inflight_non_stream(receiver, request_permit, &protocol).await;
-
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("response budget exceeded")
-            );
-        }
     }
 
     #[tokio::test]
@@ -5344,35 +3831,6 @@ mod tests {
             stats.text_bytes,
             "system".len() as u64 + "hello".len() as u64 + "tool output".len() as u64
         );
-    }
-
-    #[test]
-    fn provider_request_observer_keeps_prompt_too_long_max_stats() {
-        let state = Arc::new(StdMutex::new(RequestObserverState::default()));
-        let observer = provider_request_observer(state.clone());
-
-        observer(ProviderRequestObserverEvent {
-            event: ProviderRequestObserverEventKind::PromptTooLongRetry,
-            prompt_too_long_retries: 1,
-            original_body_bytes: 300,
-            shrunk_body_bytes: 200,
-            dropped_items: 1,
-            ..ProviderRequestObserverEvent::default()
-        });
-        observer(ProviderRequestObserverEvent {
-            event: ProviderRequestObserverEventKind::PromptTooLongRetry,
-            prompt_too_long_retries: 2,
-            original_body_bytes: 280,
-            shrunk_body_bytes: 150,
-            dropped_items: 3,
-            ..ProviderRequestObserverEvent::default()
-        });
-
-        let state = state.lock().unwrap();
-        assert_eq!(state.prompt_too_long_retries, 2);
-        assert_eq!(state.prompt_too_long_original_body_bytes, 300);
-        assert_eq!(state.prompt_too_long_shrunk_body_bytes, 200);
-        assert_eq!(state.prompt_too_long_dropped_items, 3);
     }
 
     #[test]
@@ -5670,8 +4128,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_protocol_headers_are_scoped_and_part_of_inflight_identity() {
-        let request = request_with_system(None);
+    fn anthropic_protocol_headers_are_scoped() {
         let mut headers = HeaderMap::new();
         headers.append(
             "anthropic-beta",
@@ -5692,13 +4149,6 @@ mod tests {
         assert_eq!(forwarded["anthropic-version"], "2023-06-01");
         assert!(forwarded.get("authorization").is_none());
         assert!(forwarded.get("cookie").is_none());
-        let baseline = compute_request_hash(&request, &forwarded);
-        let mut other = forwarded.clone();
-        other.insert("anthropic-beta", HeaderValue::from_static("other-beta"));
-        assert_ne!(baseline, compute_request_hash(&request, &other));
-        other = forwarded.clone();
-        other.insert("anthropic-version", HeaderValue::from_static("2026-01-01"));
-        assert_ne!(baseline, compute_request_hash(&request, &other));
         assert_eq!(
             anthropic_messages_request_headers(
                 &headers,
@@ -5706,11 +4156,7 @@ mod tests {
             ),
             forwarded
         );
-        for provider in [
-            ProviderType::OpenAI,
-            ProviderType::ChatGPT,
-            ProviderType::Copilot,
-        ] {
+        for provider in [ProviderType::OpenAI, ProviderType::ChatGPT] {
             assert!(anthropic_messages_request_headers(&headers, &provider).is_empty());
         }
     }
@@ -5896,13 +4342,10 @@ fn native_stream_failure_keeps_structured_code_without_a_body_preview() {
         json!({"type":"error", "status":503, "error":{"headers":{"Retry-After":3,"X-Request-Id":"req-test"},"code":"policy_capacity_unavailable", "message":"retry"}, "extra":"x".repeat(3_000)}),
         json!({"type":"response.failed", "response":{"error":{"headers":{"Retry-After":3,"X-Request-Id":"req-test"},"code":"policy_capacity_unavailable", "message":"retry"}}, "extra":"x".repeat(3_000)}),
     ] {
-        let event = ProviderEvent::openai_responses(
-            SseEvent {
-                event: data["type"].as_str().unwrap().into(),
-                data,
-            },
-            Vec::new(),
-        );
+        let event = ProviderEvent::Responses(SseEvent {
+            event: data["type"].as_str().unwrap().into(),
+            data,
+        });
         let metadata = native_response_failure_metadata(&event).unwrap();
         assert!(metadata.body_preview.is_none());
         assert_eq!(
@@ -5926,33 +4369,20 @@ fn native_responses_downstream_raw_payload_logging_respects_flag() {
             "chatgpt"
         }
 
-        async fn chat(
-            &self,
-            _request: MessagesRequest,
-        ) -> Result<
-            futures::stream::BoxStream<
-                'static,
-                Result<ProviderEvent, aisub2api_providers::ProviderError>,
-            >,
-            aisub2api_providers::ProviderError,
-        > {
-            unreachable!()
+        async fn endpoints(&self, _: &str) -> aisub2api_engine::Endpoints {
+            aisub2api_engine::Endpoints::responses()
         }
-
-        async fn responses(
+        async fn send(
             &self,
-            _request: NativeResponsesRequest,
-            _observer: Option<aisub2api_providers::provider::ProviderRequestObserver>,
-        ) -> Result<NativeResponsesResponse, aisub2api_providers::ProviderError> {
+            _plan: ExecutionPlan,
+            _observer: Option<ProviderRequestObserver>,
+        ) -> Result<aisub2api_engine::provider::UpstreamResponse, ProviderError> {
             let completed = SseEvent {
                 event: "response.completed".to_string(),
                 data: json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}),
             };
-            let stream = futures::stream::iter(vec![Ok(ProviderEvent::openai_responses(
-                completed,
-                Vec::new(),
-            ))]);
-            Ok(NativeResponsesResponse {
+            let stream = futures::stream::iter(vec![Ok(ProviderEvent::Responses(completed))]);
+            Ok(aisub2api_engine::provider::UpstreamResponse {
                 headers: HeaderMap::new(),
                 stream: Box::pin(stream),
             })
@@ -5987,7 +4417,6 @@ fn native_responses_downstream_raw_payload_logging_respects_flag() {
                         base_url: String::new(),
                         proxy: String::new(),
                         provider_type: Some(aisub2api_config::settings::ProviderType::ChatGPT),
-                        copilot: None,
                         chatgpt: None,
                         runtime: Default::default(),
                         reasoning_markers: Default::default(),
@@ -6049,11 +4478,13 @@ fn native_responses_downstream_raw_payload_logging_respects_flag() {
                     }]
                 });
 
-                let response = execute_responses_request(
+                let generation = state.generation.load(std::sync::atomic::Ordering::Acquire);
+                let response = execute(
                     state,
                     headers,
-                    body,
-                    "chatgpt/gpt-6.2-astra".to_string(),
+                    generation,
+                    Inbound::Responses(body),
+                    DownstreamProtocol::responses("chatgpt/gpt-6.2-astra", Default::default()),
                 )
                 .await;
                 assert_eq!(response.status(), StatusCode::OK);

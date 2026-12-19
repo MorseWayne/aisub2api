@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use aisub2api_core::{Content, MessageContent, MessagesRequest};
+use crate::messages::{Content, MessageContent, MessagesRequest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub(super) const IDENTIFIER_MAX_BYTES: usize = 64;
+pub const IDENTIFIER_MAX_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct ResponsesCorrelation {
@@ -81,23 +81,31 @@ impl ResponsesCorrelation {
         correlation
     }
 
-    pub(super) fn upstream_tool_name<'a>(&'a self, name: &'a str) -> &'a str {
+    pub fn upstream_tool_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.tool_names.to_upstream(name)
     }
 
-    pub(super) fn anthropic_tool_name<'a>(&'a self, name: &'a str) -> &'a str {
+    pub fn anthropic_tool_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.tool_names.restore_original(name)
     }
 
-    pub(super) fn upstream_call_id<'a>(&'a self, id: &'a str) -> &'a str {
+    pub fn upstream_call_id<'a>(&'a self, id: &'a str) -> &'a str {
         self.tool_call_ids.to_upstream(id)
     }
 
-    pub(super) fn anthropic_call_id<'a>(&'a self, id: &'a str) -> &'a str {
+    pub fn anthropic_call_id<'a>(&'a self, id: &'a str) -> &'a str {
         self.tool_call_ids.restore_original(id)
     }
 
-    pub(super) fn restore_response_event(&self, value: &Value) -> Value {
+    pub fn restore_owned(&self, mut value: Value) -> Value {
+        if !self.tool_names.from_upstream.is_empty() || !self.tool_call_ids.from_upstream.is_empty()
+        {
+            self.restore_response_value(&mut value);
+        }
+        value
+    }
+
+    pub fn restore_response_event(&self, value: &Value) -> Value {
         let mut value = value.clone();
         self.restore_response_value(&mut value);
         value

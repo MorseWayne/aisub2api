@@ -16,13 +16,23 @@
           "tools": [
             {
               "description": "Run a shell command",
-              "format": {
-                "definition": "start: command\ncommand: /[\\s\\S]+/",
-                "syntax": "lark",
-                "type": "grammar"
-              },
               "name": "Bash",
-              "type": "custom"
+              "strict": false,
+              "type": "function",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ]
+              }
             }
           ],
           "type": "namespace"

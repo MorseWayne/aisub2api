@@ -1,7 +1,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use base64::Engine;
@@ -28,7 +31,7 @@ const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const MAX_DEVICE_POLL_ATTEMPTS: u32 = 60;
 const CHATGPT_AUTH_NEEDED_MESSAGE: &str = "ChatGPT authentication required; run `aisub2api provider login chatgpt` in an interactive terminal";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatGptToken {
     pub access_token: String,
     pub refresh_token: String,
@@ -72,9 +75,44 @@ struct TokenResponse {
     expires_in: Option<i64>,
 }
 
-pub struct ChatGptAuth {
+struct Grant {
     token: RwLock<Option<ChatGptToken>>,
-    token_refresh_lock: Mutex<()>,
+    revision: AtomicU64,
+    disk: bool,
+    refresh: Mutex<()>,
+}
+
+impl Grant {
+    fn new(token: Option<ChatGptToken>, disk: bool) -> Arc<Self> {
+        Arc::new(Self {
+            token: RwLock::new(token),
+            revision: AtomicU64::new(0),
+            disk,
+            refresh: Mutex::new(()),
+        })
+    }
+    /// Reloaded providers can have different HTTP settings while still sharing
+    /// a refresh token. Retire this state when its last provider is dropped.
+    fn for_dir(dir: &Path) -> Arc<Self> {
+        use std::{
+            collections::HashMap,
+            sync::{LazyLock, Weak},
+        };
+        static GRANTS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Weak<Grant>>>> =
+            LazyLock::new(Default::default);
+        let mut grants = GRANTS.lock().expect("grant registry");
+        grants.retain(|_, g| g.strong_count() > 0);
+        if let Some(grant) = grants.get(dir).and_then(Weak::upgrade) {
+            return grant;
+        }
+        let grant = Self::new(None, true);
+        grants.insert(dir.into(), Arc::downgrade(&grant));
+        grant
+    }
+}
+
+pub struct ChatGptAuth {
+    grant: Arc<Grant>,
     token_dir: PathBuf,
     http_client: Client,
     max_response_body_bytes: u64,
@@ -89,8 +127,7 @@ impl ChatGptAuth {
     #[cfg(test)]
     pub(super) fn for_test_with_token(token: Option<ChatGptToken>) -> Arc<Self> {
         Arc::new(Self {
-            token: RwLock::new(token),
-            token_refresh_lock: Mutex::new(()),
+            grant: Grant::new(token, false),
             token_dir: std::env::temp_dir()
                 .join(format!("aisub2api-auth-{}", uuid::Uuid::new_v4())),
             http_client: Client::new(),
@@ -107,14 +144,14 @@ impl ChatGptAuth {
             .map_err(|e| ProviderError::Network(format!("failed to create token dir: {e}")))?;
 
         let auth = Arc::new(Self {
-            token: RwLock::new(Self::load_token(&token_dir)),
-            token_refresh_lock: Mutex::new(()),
+            grant: Grant::for_dir(&token_dir),
             token_dir,
             http_client,
             max_response_body_bytes,
         });
 
-        if auth.token.read().await.is_some() {
+        auth.sync_revision().await;
+        if auth.grant.token.read().await.is_some() {
             info!("Loaded existing ChatGPT token from disk");
         }
 
@@ -147,22 +184,61 @@ impl ChatGptAuth {
     }
 
     fn load_token(dir: &Path) -> Option<ChatGptToken> {
-        let path = Self::token_path(dir);
-        fs::read_to_string(&path)
+        let body = read_record(&Self::token_path(dir), 256 * 1024).ok()?;
+        serde_json::from_str::<ChatGptToken>(&body)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|t| !t.access_token.is_empty())
+    }
+    fn save_token(&self, token: &ChatGptToken) -> Result<(), ProviderError> {
+        let body = serde_json::to_string_pretty(token).map_err(|_| chatgpt_auth_needed_error())?;
+        write_private_file(&Self::token_path(&self.token_dir), &body)
+            .map_err(|e| ProviderError::Network(format!("cannot persist ChatGPT credentials: {e}")))
     }
 
-    fn save_token(&self, token: &ChatGptToken) {
-        let path = Self::token_path(&self.token_dir);
-        match serde_json::to_string_pretty(token) {
-            Ok(body) => {
-                if let Err(e) = write_private_file(&path, &body) {
-                    warn!("Failed to save ChatGPT token: {e}");
-                }
-            }
-            Err(e) => warn!("Failed to serialize ChatGPT token: {e}"),
+    /// Serialize refresh, login and invalidation across local processes.
+    /// Read-only dispatch only needs an atomic snapshot of token.json.
+    async fn writer(&self) -> Result<Option<fs::File>, ProviderError> {
+        if !self.grant.disk {
+            return Ok(None);
         }
+        let path = self.token_dir.join("token.lock");
+        tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)?;
+            file.lock()?;
+            Ok(Some(file))
+        })
+        .await
+        .map_err(|_| ProviderError::Network("credential lock task failed".into()))?
+        .map_err(|e| ProviderError::Network(format!("cannot lock ChatGPT credentials: {e}")))
+    }
+
+    // Caller holds the shared per-directory mutex. A missing or malformed
+    // replacement is a revocation, never a reason to keep using the old copy.
+    async fn sync_record(&self) {
+        if !self.grant.disk {
+            return;
+        }
+        let record = Self::load_token(&self.token_dir);
+        if *self.grant.token.read().await != record {
+            self.install(record).await;
+        }
+    }
+
+    async fn install(&self, next: Option<ChatGptToken>) {
+        let mut token = self.grant.token.write().await;
+        *token = next;
+        self.grant.revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) async fn sync_revision(&self) -> u64 {
+        let _guard = self.grant.refresh.lock().await;
+        self.sync_record().await;
+        self.grant.revision.load(Ordering::Acquire)
     }
 
     pub async fn start_device_code(&self) -> Result<DeviceCodeInfo, ProviderError> {
@@ -238,7 +314,7 @@ impl ChatGptAuth {
                     )
                     .await?;
                 let access = token.access_token.clone();
-                self.store_token(token).await;
+                self.store_token(token).await?;
                 return Ok(access);
             }
 
@@ -273,87 +349,101 @@ impl ChatGptAuth {
         self.complete_device_code(&info).await
     }
 
-    pub async fn get_token(&self) -> Result<ChatGptToken, ProviderError> {
-        if !self.token_needs_refresh().await {
-            return self.current_token().await;
-        }
-
-        let _refresh_guard = self.token_refresh_lock.lock().await;
-
-        if !self.token_needs_refresh().await {
-            return self.current_token().await;
-        }
-
-        if self.token.read().await.is_none() {
-            self.run_device_flow().await?;
-        } else {
-            self.refresh_access_token().await?;
-        }
-
-        self.current_token().await
+    pub async fn get_existing_token(&self) -> Result<ChatGptToken, ProviderError> {
+        self.token_for_revision(None).await
     }
 
-    pub async fn get_existing_token(&self) -> Result<ChatGptToken, ProviderError> {
-        self.current_token().await?;
+    pub(super) async fn token_for_revision(
+        &self,
+        revision: Option<u64>,
+    ) -> Result<ChatGptToken, ProviderError> {
+        let _guard = self.grant.refresh.lock().await;
+        self.sync_record().await;
+        if revision.is_some_and(|v| v != self.grant.revision.load(Ordering::Acquire)) {
+            return Err(ProviderError::ServiceUnavailable(
+                "ChatGPT credentials changed during request binding".into(),
+            ));
+        }
+        let previous = self.current_token().await?;
         if !self.token_needs_refresh().await {
-            return self.current_token().await;
+            return Ok(previous);
         }
-
-        let _refresh_guard = self.token_refresh_lock.lock().await;
-        if self.token.read().await.is_none() {
-            return Err(chatgpt_auth_needed_error());
-        }
-        if self.token_needs_refresh().await {
-            self.refresh_access_token().await?;
-        }
+        self.refresh_access_token(&previous).await?;
         self.current_token().await
     }
 
     pub(super) fn model_cache_identity(&self) -> Option<String> {
-        let token = self.token.try_read().ok()?;
+        let token = self.grant.token.try_read().ok()?;
         Some(token.as_ref().map_or_else(
             || "unauthenticated".to_string(),
             ChatGptToken::model_cache_identity,
         ))
     }
 
-    pub async fn force_refresh_token(&self) -> Result<ChatGptToken, ProviderError> {
-        let _refresh_guard = self.token_refresh_lock.lock().await;
-        self.refresh_access_token().await?;
+    pub(super) async fn refresh_rejected(
+        &self,
+        rejected: &ChatGptToken,
+    ) -> Result<ChatGptToken, ProviderError> {
+        let _guard = self.grant.refresh.lock().await;
+        self.sync_record().await;
+        let current = self.current_token().await?;
+        if current.account_id != rejected.account_id
+            || (self.grant.disk
+                && current.model_cache_identity() != rejected.model_cache_identity())
+        {
+            return Err(chatgpt_auth_needed_error());
+        }
+        if current.access_token != rejected.access_token
+            || current.refresh_token != rejected.refresh_token
+        {
+            return Ok(current);
+        }
+        self.refresh_access_token(&current).await?;
         self.current_token().await
     }
 
-    pub async fn clear_token(&self) {
-        let path = Self::token_path(&self.token_dir);
-        if let Err(e) = fs::remove_file(&path)
+    pub(super) async fn clear_rejected(&self, rejected: &ChatGptToken) {
+        let _guard = self.grant.refresh.lock().await;
+        let Ok(_file) = self.writer().await else {
+            return;
+        };
+        self.sync_record().await;
+        if self.grant.token.read().await.as_ref() != Some(rejected) {
+            return;
+        }
+        if self.grant.disk
+            && let Err(e) = fs::remove_file(Self::token_path(&self.token_dir))
             && e.kind() != io::ErrorKind::NotFound
         {
             warn!("Failed to remove ChatGPT token: {e}");
         }
-        let mut current = self.token.write().await;
-        *current = None;
+        self.install(None).await;
     }
 
     async fn token_needs_refresh(&self) -> bool {
-        let token = self.token.read().await;
+        let token = self.grant.token.read().await;
         token.as_ref().is_none_or(|token| {
             chrono::Utc::now().timestamp() + TOKEN_REFRESH_MARGIN_SECS >= token.expires_at
         })
     }
 
     async fn current_token(&self) -> Result<ChatGptToken, ProviderError> {
-        self.token
+        self.grant
+            .token
             .read()
             .await
             .clone()
             .ok_or_else(chatgpt_auth_needed_error)
     }
 
-    async fn refresh_access_token(&self) -> Result<(), ProviderError> {
-        let current =
-            self.token.read().await.clone().ok_or_else(|| {
-                ProviderError::Authentication("no ChatGPT refresh token".to_string())
-            })?;
+    async fn refresh_access_token(&self, current: &ChatGptToken) -> Result<(), ProviderError> {
+        let _file = self.writer().await?;
+        self.sync_record().await;
+        if self.grant.token.read().await.as_ref() != Some(current)
+            || current.refresh_token.is_empty()
+        {
+            return Err(chatgpt_auth_needed_error());
+        }
 
         let response = self
             .http_client
@@ -383,8 +473,16 @@ impl ChatGptAuth {
             "invalid ChatGPT token refresh response",
         )
         .await?;
-        let token = token_from_response(data, Some(&current));
-        self.store_token(token).await;
+        let token = token_from_response(data, Some(current));
+        if token.account_id != current.account_id {
+            return Err(chatgpt_auth_needed_error());
+        }
+        self.sync_record().await;
+        if self.grant.token.read().await.as_ref() != Some(current) {
+            return Err(chatgpt_auth_needed_error());
+        }
+        self.save_token(&token)?;
+        self.install(Some(token)).await;
         Ok(())
     }
 
@@ -427,10 +525,12 @@ impl ChatGptAuth {
         Ok(token_from_response(data, None))
     }
 
-    async fn store_token(&self, token: ChatGptToken) {
-        self.save_token(&token);
-        let mut current = self.token.write().await;
-        *current = Some(token);
+    async fn store_token(&self, token: ChatGptToken) -> Result<(), ProviderError> {
+        let _guard = self.grant.refresh.lock().await;
+        let _file = self.writer().await?;
+        self.save_token(&token)?;
+        self.install(Some(token)).await;
+        Ok(())
     }
 }
 
@@ -595,8 +695,7 @@ mod tests {
 
     fn auth_with_token_dir(token: Option<ChatGptToken>, token_dir: PathBuf) -> ChatGptAuth {
         ChatGptAuth {
-            token: RwLock::new(token),
-            token_refresh_lock: Mutex::new(()),
+            grant: Grant::new(token, false),
             token_dir,
             http_client: Client::new(),
             max_response_body_bytes: 1024 * 1024,
@@ -609,6 +708,59 @@ mod tests {
         format!("{header}.{body}.sig")
     }
 
+    #[tokio::test]
+    async fn reload_shares_the_grant_without_sharing_http_clients() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let before = ChatGptToken {
+            access_token: "old".into(),
+            refresh_token: "one".into(),
+            account_id: Some("owner".into()),
+            expires_at: i64::MAX,
+            email: None,
+        };
+        let mut old = auth_with_token_dir(None, dir.clone());
+        old.grant = Grant::for_dir(&dir);
+        let mut new = auth_with_token_dir(None, dir.clone());
+        new.grant = Grant::for_dir(&dir);
+        fs::create_dir(&dir).unwrap();
+        old.save_token(&before).unwrap();
+        let stamp = old.sync_revision().await;
+        let after = ChatGptToken {
+            access_token: "new".into(),
+            refresh_token: "two".into(),
+            account_id: Some("other".into()),
+            ..before.clone()
+        };
+        new.save_token(&after).unwrap();
+        assert!(old.token_for_revision(Some(stamp)).await.is_err());
+        old.clear_rejected(&before).await;
+        assert!(old.refresh_rejected(&before).await.is_err());
+        assert_eq!(new.get_existing_token().await.unwrap().access_token, "new");
+        fs::remove_file(ChatGptAuth::token_path(&dir)).unwrap();
+        assert!(new.get_existing_token().await.is_err());
+        assert!(old.get_existing_token().await.is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_unauthorized_requests_cannot_refresh_or_clear_new_credentials() {
+        let before = ChatGptToken {
+            access_token: "old".into(),
+            refresh_token: "one".into(),
+            expires_at: 0,
+            account_id: Some("owner".into()),
+            email: None,
+        };
+        let after = ChatGptToken {
+            access_token: "new".into(),
+            refresh_token: "two".into(),
+            ..before.clone()
+        };
+        let auth = auth_with_token(Some(after));
+        let (a, ()) = tokio::join!(auth.refresh_rejected(&before), auth.clear_rejected(&before));
+        assert_eq!(a.unwrap().access_token, "new");
+        assert_eq!(auth.current_token().await.unwrap().refresh_token, "two");
+    }
     #[tokio::test]
     async fn token_refresh_state_uses_margin() {
         let now = chrono::Utc::now().timestamp();
@@ -678,7 +830,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        auth.token.write().await.as_mut().unwrap().account_id = Some("account-b".to_string());
+        auth.grant.token.write().await.as_mut().unwrap().account_id = Some("account-b".to_string());
         release_tx.send(()).unwrap();
         let error = task.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("identity changed"));
@@ -863,7 +1015,8 @@ mod tests {
             expires_at: 123,
             account_id: Some("account".to_string()),
             email: None,
-        });
+        })
+        .unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

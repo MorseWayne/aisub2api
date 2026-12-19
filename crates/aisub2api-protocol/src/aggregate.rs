@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
-use aisub2api_core::SseEvent;
+use crate::SseEvent;
 use serde_json::Value;
 
-pub(crate) fn response_from_events(events: &[SseEvent]) -> Option<Value> {
+pub fn response_from_events(events: &[SseEvent]) -> Option<Value> {
     let mut message = None;
     let mut content = BTreeMap::new();
+    let mut invalid_tool = false;
     let mut partial_input_json = BTreeMap::<u32, String>::new();
 
     for event in events {
@@ -37,7 +38,8 @@ pub(crate) fn response_from_events(events: &[SseEvent]) -> Option<Value> {
                 apply_content_delta(data, &mut content, &mut partial_input_json);
             }
             Some("content_block_stop") => {
-                apply_content_block_stop(data, &mut content, &mut partial_input_json);
+                invalid_tool |=
+                    !apply_content_block_stop(data, &mut content, &mut partial_input_json);
             }
             Some("message_delta") => {
                 if let Some(message) = message.as_mut() {
@@ -49,6 +51,16 @@ pub(crate) fn response_from_events(events: &[SseEvent]) -> Option<Value> {
     }
 
     let mut message = message?;
+    if invalid_tool || !partial_input_json.is_empty() {
+        if !matches!(
+            message["stop_reason"].as_str(),
+            Some("max_tokens" | "refusal")
+        ) {
+            return None;
+        }
+        // A truncated call must never be exposed as an executable empty object.
+        content.retain(|_, block| block["type"] != "tool_use");
+    }
     if let Some(object) = message.as_object_mut() {
         object.insert(
             "content".to_string(),
@@ -114,30 +126,30 @@ fn apply_content_block_stop(
     data: &Value,
     content: &mut BTreeMap<u32, Value>,
     partial_input_json: &mut BTreeMap<u32, String>,
-) {
+) -> bool {
     let Some(index) = event_index(data) else {
-        return;
+        return true;
     };
     let Some(arguments) = partial_input_json.remove(&index) else {
-        return;
+        return true;
     };
     let Ok(input) = serde_json::from_str::<Value>(&arguments) else {
-        return;
+        return false;
     };
     if let Some(block) = content.get_mut(&index).and_then(Value::as_object_mut) {
         block.insert("input".to_string(), input);
     }
+    true
 }
 
 fn append_string_field(block: &mut Value, field: &str, fragment: &str) {
     if let Some(object) = block.as_object_mut() {
-        let mut value = object
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        value.push_str(fragment);
-        object.insert(field.to_string(), Value::String(value));
+        let value = object
+            .entry(field)
+            .or_insert_with(|| Value::String(String::new()));
+        if let Value::String(text) = value {
+            text.push_str(fragment);
+        }
     }
 }
 
@@ -171,7 +183,7 @@ fn apply_message_delta(data: &Value, message: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use aisub2api_core::SseEvent;
+    use crate::SseEvent;
     use serde_json::json;
 
     use super::*;

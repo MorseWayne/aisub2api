@@ -1,5 +1,3 @@
-//! Core types for aisub2api: request/response types, SSE events, error mapping.
-
+//! Shared model descriptions and API error envelopes.
 pub mod types;
-
 pub use types::*;

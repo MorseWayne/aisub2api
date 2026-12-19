@@ -105,7 +105,7 @@ async fn dropping_responses_consumer_closes_idle_upstream_socket() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(event.native_event().is_some());
+    assert!(event.response().is_some());
     drop(stream);
     assert_eq!(
         timeout(Duration::from_secs(2), upstream)
@@ -177,9 +177,7 @@ async fn incomplete_terminal_event_closes_sse_and_records_usage() {
             .unwrap();
         if native {
             let result = result.unwrap();
-            let Some(crate::provider::NativeProviderEvent::OpenAiResponses(event)) =
-                result.native_event()
-            else {
+            let Some(event) = result.response() else {
                 panic!("missing native terminal event");
             };
             assert_eq!(event.data, expected);

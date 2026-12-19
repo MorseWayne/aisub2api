@@ -17,7 +17,7 @@
 
 ## Known Contract
 
-- Native `/v1/responses` is streaming-only and stateless for OpenAI and ChatGPT providers. Downstream WebSocket probes return 426.
+- The inference engine accepts stateless JSON and SSE on `/v1/responses` for OpenAI and ChatGPT providers. ChatGPT still streams upstream. Downstream WebSocket probes return 426.
 - OpenAI preserves native request fields. ChatGPT normalizes input, reasoning and Responses Lite and removes unsupported `temperature`, `top_p` and `max_output_tokens`.
 - Native items preserve incremental tools, configuration updates, numeric reasoning, item IDs, image references, encrypted output, annotations, logprobs, client metadata and unknown fields.
 - `/v1/models` exposes aisub2api capabilities. All eleven built-in ChatGPT models prefer the catalog maximum and default to 872K offline. GPT-6.3 Astra uses Full in Auto. The v4 cache migration drops its old v3 window entry. Explicit settings take precedence.

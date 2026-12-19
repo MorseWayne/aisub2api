@@ -24,13 +24,14 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use serde_json::{Map, Value};
 
-use aisub2api_core::{Message, MessageContent, MessagesRequest, ModelInfo, Role};
+use aisub2api_core::ModelInfo;
+use aisub2api_protocol::messages::{Message, MessageContent, MessagesRequest, Role};
 use aisub2api_providers::provider::ProviderError;
 
 use aisub2api_config::Settings;
 use aisub2api_config::settings::{
-    ChatGptProviderConfig, ClaudeCodeContextMode, CopilotProviderConfig, ModelAliasConfig,
-    ModelConfig, ModelReasoningEffort, ProviderConfig, ProviderType,
+    ChatGptProviderConfig, ClaudeCodeContextMode, ModelAliasConfig, ModelConfig,
+    ModelReasoningEffort, ProviderConfig, ProviderType,
 };
 use app::{
     App, CachedOAuthAccount, ConfirmAction, ConfirmKind, ConfirmOverlay, DetailOverlay,
@@ -48,6 +49,11 @@ const OAUTH_ACCOUNTS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const CUSTOM_MODEL_ITEM: &str = "Custom model...";
 
 pub fn run() -> anyhow::Result<()> {
+    // Never open a blank editable configuration over a failed migration.
+    let settings = match Settings::config_file_path() {
+        Some(path) if path.exists() => Settings::load(&path)?,
+        _ => Settings::default(),
+    };
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(
@@ -59,7 +65,6 @@ pub fn run() -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let settings = load_settings();
     let result = run_app(&mut terminal, settings);
 
     disable_raw_mode()?;
@@ -72,16 +77,6 @@ pub fn run() -> anyhow::Result<()> {
     terminal.show_cursor()?;
 
     result
-}
-
-fn load_settings() -> Settings {
-    match Settings::config_file_path() {
-        Some(path) if path.exists() => Settings::load(&path).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to load config, using defaults: {e}");
-            Settings::default()
-        }),
-        _ => Settings::default(),
-    }
 }
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, settings: Settings) -> anyhow::Result<()>
@@ -703,11 +698,6 @@ fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
                             };
                             provider_type = provider_type_with_id(provider_type, &id);
 
-                            let copilot = if provider_type == ProviderType::Copilot {
-                                Some(CopilotProviderConfig::default())
-                            } else {
-                                None
-                            };
                             let chatgpt = if provider_type == ProviderType::ChatGPT {
                                 Some(ChatGptProviderConfig::default())
                             } else {
@@ -725,7 +715,6 @@ fn handle_overlay_key(app: &mut App, key: event::KeyEvent) {
                                     base_url: provider_type.default_base_url().to_string(),
                                     proxy: String::new(),
                                     provider_type: Some(provider_type),
-                                    copilot,
                                     chatgpt,
                                     runtime: Default::default(),
                                     reasoning_markers: Default::default(),
@@ -1582,7 +1571,6 @@ fn add_provider(app: &mut App) {
     let types = vec![
         ProviderType::OpenAI,
         ProviderType::Anthropic,
-        ProviderType::Copilot,
         ProviderType::ChatGPT,
         ProviderType::OpenRouter,
         ProviderType::Google,
@@ -1591,7 +1579,6 @@ fn add_provider(app: &mut App) {
     let items: Vec<String> = types
         .iter()
         .map(|t| match t {
-            ProviderType::Copilot => format!("{} — OAuth, no API key needed", t.display_name()),
             ProviderType::ChatGPT => format!("{} — ChatGPT OAuth", t.display_name()),
             ProviderType::OpenAI => format!("{} — API key", t.display_name()),
             ProviderType::Anthropic => format!("{} — API key", t.display_name()),
@@ -1655,7 +1642,6 @@ fn provider_compatibility_label(provider_type: &ProviderType) -> &'static str {
             "OpenAI-compatible"
         }
         ProviderType::Anthropic => "Anthropic-compatible",
-        ProviderType::Copilot => "Copilot OAuth",
         ProviderType::ChatGPT => "ChatGPT OAuth",
     }
 }
@@ -1885,26 +1871,37 @@ fn check_anthropic_provider_via_chat(
         let provider = aisub2api_providers::create_provider(&pid, cfg, &settings_clone)
             .await
             .map_err(|e| format!("Provider init failed: {e}"))?;
-        let _stream = provider
-            .chat(MessagesRequest {
-                model: model_for_request,
-                system: None,
-                messages: vec![Message {
-                    role: Role::User,
-                    content: MessageContent::Text("ping".into()),
-                }],
-                max_tokens: Some(1),
-                temperature: None,
-                top_p: None,
-                top_k: None,
-                stop_sequences: None,
-                stream: false,
-                tools: None,
-                tool_choice: None,
-                thinking: None,
-                metadata: None,
-                extra: Default::default(),
-            })
+        let request = MessagesRequest {
+            model: model_for_request,
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: MessageContent::Text("ping".into()),
+            }],
+            max_tokens: Some(1),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: false,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            metadata: None,
+            extra: Default::default(),
+        };
+        let plan = aisub2api_engine::ExecutionPlan::bind(
+            provider.as_ref(),
+            aisub2api_protocol::Inbound::Messages(Box::new(request), None),
+            Default::default(),
+        )
+        .await
+        .map_err(provider_check_error)?;
+        let response = plan
+            .execute(provider.as_ref(), None)
+            .await
+            .map_err(provider_check_error)?;
+        aisub2api_engine::execution::verify_probe(response.stream)
             .await
             .map_err(provider_check_error)?;
         Ok(ProviderCheckOk {
@@ -1951,7 +1948,7 @@ fn provider_probe_model(
         })
 }
 
-/// Start the GitHub OAuth device flow for a Copilot provider in the background.
+/// Start the ChatGPT OAuth device flow in the background.
 fn start_oauth_flow(app: &mut App, provider_id: &str) {
     let pid = provider_id.to_string();
     let settings = app.settings.clone();
@@ -1985,41 +1982,6 @@ fn start_oauth_flow(app: &mut App, provider_id: &str) {
             };
 
             match provider_type {
-                ProviderType::Copilot => {
-                    match aisub2api_providers::copilot::auth::CopilotAuth::new(
-                        client,
-                        "vscode",
-                        settings.http.max_response_body_bytes,
-                    )
-                    .await
-                    {
-                        Ok(auth) => match auth.start_device_code().await {
-                            Ok(info) => {
-                                let _ = tx.send(OAuthResult::CodeInfo {
-                                    url: info.verification_uri.clone(),
-                                    code: info.user_code.clone(),
-                                    device_code: info.device_code.clone(),
-                                    interval: info.interval,
-                                });
-                                match auth.complete_device_code(&info).await {
-                                    Ok(token) => {
-                                        let _ = auth.refresh_copilot_token().await;
-                                        let _ = tx.send(OAuthResult::Token(token));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(OAuthResult::Error(e.to_string()));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(OAuthResult::Error(e.to_string()));
-                            }
-                        },
-                        Err(e) => {
-                            let _ = tx.send(OAuthResult::Error(e.to_string()));
-                        }
-                    }
-                }
                 ProviderType::ChatGPT => {
                     match aisub2api_providers::chatgpt::ChatGptAuth::new(
                         client,
@@ -2067,7 +2029,7 @@ fn build_tui_oauth_http_client(
     settings: &Settings,
     provider_id: &str,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = aisub2api_providers::http::upstream_client()
         .hickory_dns(true)
         .connect_timeout(Duration::from_secs(settings.http.connect_timeout))
         .read_timeout(Duration::from_secs(settings.http.read_timeout));
@@ -2302,17 +2264,6 @@ fn oauth_provider(app: &mut App) {
         if cfg.resolve_type(&id).needs_api_key() {
             app.show_toast(Toast::info(
                 "This provider uses API key authentication, not OAuth",
-            ));
-            return;
-        }
-        if cfg.resolve_type(&id) == ProviderType::Copilot
-            && cfg
-                .copilot
-                .as_ref()
-                .is_some_and(|c| c.oauth_app == "opencode")
-        {
-            app.show_toast(Toast::info(
-                "OpenCode Zen uses direct GitHub token authentication",
             ));
             return;
         }
@@ -3186,9 +3137,9 @@ mod tests {
     fn claude_code_env_sync_sets_proxy_and_model_keys() {
         let mut settings = Settings {
             model: ModelConfig {
-                default: ModelAliasConfig::new("copilot/claude-sonnet-4"),
-                reasoning: Some(ModelAliasConfig::new("copilot/deepseek-v4-flash")),
-                opus: Some(ModelAliasConfig::new("copilot/claude-opus-4")),
+                default: ModelAliasConfig::new("gateway/claude-sonnet-4"),
+                reasoning: Some(ModelAliasConfig::new("gateway/deepseek-v4-flash")),
+                opus: Some(ModelAliasConfig::new("gateway/claude-opus-4")),
                 sonnet: Some(ModelAliasConfig::new("openai/gpt-5")),
                 haiku: Some(ModelAliasConfig::new("openai/gpt-5-mini")),
             },
@@ -3239,17 +3190,17 @@ mod tests {
         assert_eq!(env["CLAUDE_CODE_ENABLE_TODO_TOOLS"], "1");
         assert_eq!(
             env.get("ANTHROPIC_MODEL").and_then(|v| v.as_str()),
-            Some("copilot/claude-sonnet-4")
+            Some("gateway/claude-sonnet-4")
         );
         assert_eq!(
             env.get("ANTHROPIC_REASONING_MODEL")
                 .and_then(|v| v.as_str()),
-            Some("copilot/deepseek-v4-flash")
+            Some("gateway/deepseek-v4-flash")
         );
         assert_eq!(
             env.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
                 .and_then(|v| v.as_str()),
-            Some("copilot/claude-opus-4")
+            Some("gateway/claude-opus-4")
         );
         assert_eq!(
             env.get("ANTHROPIC_DEFAULT_SONNET_MODEL")
@@ -3326,7 +3277,6 @@ mod tests {
                 base_url: ProviderType::ChatGPT.default_base_url().to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::ChatGPT),
-                copilot: None,
                 chatgpt: Some(ChatGptProviderConfig {
                     model_capabilities: [
                         (
@@ -3507,7 +3457,6 @@ mod tests {
                 base_url: "https://api.anthropic.com".to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::Anthropic),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -3948,7 +3897,6 @@ mod tests {
                 base_url: ProviderType::ChatGPT.default_base_url().to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::ChatGPT),
-                copilot: None,
                 chatgpt: Some(ChatGptProviderConfig::default()),
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -4017,9 +3965,9 @@ mod tests {
     #[test]
     fn reasoning_effort_picker_uses_cached_capabilities_for_any_provider() {
         let mut app = App::new(Settings::default());
-        app.settings.model.default.name = "copilot/model-x".to_string();
+        app.settings.model.default.name = "gateway/model-x".to_string();
         app.model_reasoning_efforts.insert(
-            "copilot/model-x".to_string(),
+            "gateway/model-x".to_string(),
             vec!["medium".to_string(), "high".to_string()],
         );
 
@@ -4028,7 +3976,7 @@ mod tests {
         assert_eq!(supported, vec!["", "medium", "high"]);
 
         app.model_reasoning_efforts
-            .insert("copilot/model-x".to_string(), Vec::new());
+            .insert("gateway/model-x".to_string(), Vec::new());
         let unsupported =
             reasoning_effort_picker_items(&app, &EditableSection::ModelDefaultReasoningEffort);
         assert_eq!(unsupported, vec![""]);
@@ -4037,7 +3985,7 @@ mod tests {
     #[test]
     fn fetched_model_catalog_populates_generic_reasoning_capabilities() {
         let mut app = App::new(Settings::default());
-        app.settings.model.default.name = "copilot/model-x".to_string();
+        app.settings.model.default.name = "gateway/model-x".to_string();
         app.pending_reasoning_section = Some(EditableSection::ModelDefaultReasoningEffort);
 
         let mut model = ModelInfo {
@@ -4051,7 +3999,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(FetchResult {
-            provider_id: "copilot".to_string(),
+            provider_id: "gateway".to_string(),
             models: Ok(vec![model]),
         })
         .unwrap();
@@ -4059,9 +4007,9 @@ mod tests {
 
         poll_fetch(&mut app);
 
-        assert!(app.model_capabilities_loaded.contains("copilot"));
+        assert!(app.model_capabilities_loaded.contains("gateway"));
         assert_eq!(
-            app.model_reasoning_efforts.get("copilot/model-x"),
+            app.model_reasoning_efforts.get("gateway/model-x"),
             Some(&vec!["low".to_string(), "medium".to_string()])
         );
         let Overlay::Picker(picker) = app.overlay.as_ref().expect("reasoning picker") else {
@@ -4213,7 +4161,6 @@ mod tests {
                 base_url: ProviderType::ChatGPT.default_base_url().to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::ChatGPT),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -4258,7 +4205,6 @@ mod tests {
                 base_url: ProviderType::ChatGPT.default_base_url().to_string(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::ChatGPT),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -4302,7 +4248,6 @@ mod tests {
                 base_url: "https://api.deepseek.com/v1".into(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::Custom("custom".into())),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -4372,7 +4317,6 @@ mod tests {
                 base_url: "https://example.com".into(),
                 proxy: String::new(),
                 provider_type: Some(ProviderType::CustomAnthropic("custom".into())),
-                copilot: None,
                 chatgpt: None,
                 runtime: Default::default(),
                 reasoning_markers: Default::default(),
@@ -4482,7 +4426,6 @@ mod tests {
             base_url: provider_type.default_base_url().to_string(),
             proxy: String::new(),
             provider_type: Some(provider_type.clone()),
-            copilot: (provider_type == ProviderType::Copilot).then(CopilotProviderConfig::default),
             chatgpt: (provider_type == ProviderType::ChatGPT).then(ChatGptProviderConfig::default),
             runtime: Default::default(),
             reasoning_markers: Default::default(),
@@ -4500,10 +4443,6 @@ mod tests {
         settings.providers.insert(
             "chatgpt-work".into(),
             test_provider_config(ProviderType::ChatGPT),
-        );
-        settings.providers.insert(
-            "copilot".into(),
-            test_provider_config(ProviderType::Copilot),
         );
         settings
             .providers
@@ -4529,7 +4468,6 @@ mod tests {
             queried.push(pt.clone());
             match pt {
                 ProviderType::ChatGPT => Some("alice@example.com".into()),
-                ProviderType::Copilot => Some("not signed in".into()),
                 _ => None,
             }
         });
@@ -4544,10 +4482,6 @@ mod tests {
         assert_eq!(
             app.cached_oauth_account(&ProviderType::ChatGPT),
             Some("alice@example.com")
-        );
-        assert_eq!(
-            app.cached_oauth_account(&ProviderType::Copilot),
-            Some("not signed in")
         );
         assert_eq!(app.cached_oauth_account(&ProviderType::OpenAI), None);
         assert_eq!(
@@ -4571,18 +4505,13 @@ mod tests {
             calls_after_due += 1;
             match pt {
                 ProviderType::ChatGPT => Some("bob@example.com".into()),
-                ProviderType::Copilot => Some("octocat".into()),
                 _ => None,
             }
         });
-        assert_eq!(calls_after_due, 3);
+        assert_eq!(calls_after_due, 2);
         assert_eq!(
             app.cached_oauth_account(&ProviderType::ChatGPT),
             Some("bob@example.com")
-        );
-        assert_eq!(
-            app.cached_oauth_account(&ProviderType::Copilot),
-            Some("octocat")
         );
     }
 

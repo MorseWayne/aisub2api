@@ -1,6 +1,6 @@
 use base64::Engine as _;
 
-pub(super) fn is_gpt_signature(signature: &str) -> bool {
+pub fn is_gpt_signature(signature: &str) -> bool {
     const FERNET_MIN_BYTES: usize = 73;
     const FERNET_MAX_BYTES: usize = 32 * 1024 * 1024;
     if !signature.starts_with("gAAAA") || signature.len() > FERNET_MAX_BYTES * 2 {

@@ -1,13 +1,10 @@
 use super::*;
 
 fn native(data: Value) -> ProviderEvent {
-    ProviderEvent::openai_responses(
-        SseEvent {
-            event: data["type"].as_str().unwrap().to_owned(),
-            data,
-        },
-        Vec::new(),
-    )
+    ProviderEvent::Responses(SseEvent {
+        event: data["type"].as_str().unwrap().to_owned(),
+        data,
+    })
 }
 
 fn both(data: Vec<Value>) -> (Vec<Value>, Value) {

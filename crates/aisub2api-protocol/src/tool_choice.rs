@@ -1,7 +1,7 @@
-use aisub2api_core::MessagesRequest;
+use crate::messages::MessagesRequest;
 use serde_json::{Value, json};
 
-pub(crate) fn normalize_for_anthropic_messages(request: &mut MessagesRequest) {
+pub fn normalize_for_anthropic_messages(request: &mut MessagesRequest) {
     let Some(value) = request.extra.remove("parallel_tool_calls") else {
         return;
     };
@@ -28,14 +28,14 @@ pub(crate) fn normalize_for_anthropic_messages(request: &mut MessagesRequest) {
     tool_choice.insert("disable_parallel_tool_use".to_string(), json!(true));
 }
 
-pub(crate) fn normalize_for_chat_completions(tool_choice: &Value) -> Value {
+pub fn normalize_for_chat_completions(tool_choice: &Value) -> Value {
     normalize_tool_choice(
         tool_choice,
         |name| json!({"type": "function", "function": {"name": name}}),
     )
 }
 
-pub(crate) fn normalize_for_responses(tool_choice: &Value) -> Value {
+pub fn normalize_for_responses(tool_choice: &Value) -> Value {
     normalize_tool_choice(
         tool_choice,
         |name| json!({"type": "function", "name": name}),

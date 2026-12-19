@@ -4,20 +4,19 @@
 
 ## 请求路径
 
-- `crates/aisub2api-core/src/types.rs`：canonical Messages、Content、Tool、模型能力及序列化。检查未知字段、cache_control、thinking 选项和 inline system 消息是否保留语义。
-- `crates/aisub2api-server/src/routes.rs`：鉴权、model/provider 解析、能力检查、inflight 去重、流式转发、错误映射、日志与指标。
-- `crates/aisub2api-server/src/downstream.rs`：Chat Completions/Responses 编码及 HTTP/SSE 错误契约。
-- `crates/aisub2api-providers/src/anthropic.rs`、`copilot/`：原生 Messages 路径及 provider 特有的头、参数和净化。
-- `crates/aisub2api-providers/src/openai.rs`、`openai_compat.rs`、`chat_completions.rs`、`responses.rs`：协议转换、effort、工具引用、分段参数与终结处理。
-- `crates/aisub2api-providers/src/chatgpt.rs`、`chatgpt/responses.rs`：ChatGPT backend、conversation identity、continuation 和 prompt-cache 作用域。
-- `crates/aisub2api-providers/src/sse.rs`：SSE framing 与共用原生 Messages 接收。确认当前版本，不假设历史修复已提交或安装。
+- `crates/aisub2api-server/src/routes.rs` 和 `openai.rs` 负责鉴权、配置版本、并发控制、交付和结算。
+- `crates/aisub2api-engine/src/` 负责执行计划、能力校验、请求预算、终态和取消。`provider.rs` 定义适配器接口。
+- `crates/aisub2api-protocol/src/` 负责三个客户端协议、生命周期、工具身份、已验证文档和流式映射。
+- `crates/aisub2api-providers/src/anthropic.rs`、`openai.rs`、`native_chat.rs`、`responses.rs` 和 `sse.rs` 处理各上游的请求编码和实际响应形态。
+- `crates/aisub2api-providers/src/chatgpt.rs` 和 `chatgpt/` 处理 ChatGPT 账号、Full/Lite、SSE、WebSocket、可信续传及提示缓存。
 
-OpenAI 公共 API、ChatGPT/Codex backend 和 Copilot 的行为不能直接互相替代。客户端协议、provider 上游端点、账号能力和代理对外声明分别审查。
+OpenAI 公共 API 和 ChatGPT/Codex backend 的实际能力可能不同。客户端协议、上游端点、账号能力和代理对外声明分别审查。
 
 ## 已有证据的入口
 
 在 `docs/reviews/` 查找与目标版本对应的记录。这些是历史实验，不是永久契约：
 
+- `2026-12-19-inference-final-validation.md` 记录推理引擎、登录凭据切换、工具投影和会话释放的验证边界。
 - `2026-11-05-claude-code-rea-alignment.md`：协议头/请求去重、effort 与结构化输出、session identity、thinking.display；含固定产物与 REA 提取边界。
 - `2026-11-05-claude-code-tool-search-recovery.md`：受控 MCP 和 422→502 对恢复的影响。
 - `2026-11-05-claude-code-openai-effort.md`：输入设置、实际发送与日志之间的差异，以及现有优先级。

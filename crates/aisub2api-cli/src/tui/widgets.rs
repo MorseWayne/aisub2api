@@ -847,7 +847,6 @@ pub fn render_detail_overlay(f: &mut Frame, area: Rect, overlay: &super::app::De
         .max(1);
     let type_name = match overlay.provider_type {
         aisub2api_config::settings::ProviderType::ChatGPT => "ChatGPT",
-        aisub2api_config::settings::ProviderType::Copilot => "Copilot",
         ref other => other.display_name(),
     };
     let account_style = if overlay.account.eq_ignore_ascii_case("not signed in") {

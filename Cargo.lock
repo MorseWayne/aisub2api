@@ -35,6 +35,8 @@ version = "6.0.17"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
+ "aisub2api-engine",
+ "aisub2api-protocol",
  "aisub2api-providers",
  "aisub2api-server",
  "anyhow",
@@ -66,6 +68,7 @@ dependencies = [
 name = "aisub2api-config"
 version = "6.0.17"
 dependencies = [
+ "aisub2api-core",
  "dirs",
  "serde",
  "serde_json",
@@ -85,11 +88,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "aisub2api-engine"
+version = "6.0.17"
+dependencies = [
+ "aisub2api-config",
+ "aisub2api-core",
+ "aisub2api-protocol",
+ "async-trait",
+ "futures",
+ "http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
+name = "aisub2api-protocol"
+version = "6.0.17"
+dependencies = [
+ "aisub2api-core",
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
 name = "aisub2api-providers"
 version = "6.0.17"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
+ "aisub2api-engine",
+ "aisub2api-protocol",
  "anyhow",
  "async-trait",
  "base64",
@@ -119,6 +153,8 @@ version = "6.0.17"
 dependencies = [
  "aisub2api-config",
  "aisub2api-core",
+ "aisub2api-engine",
+ "aisub2api-protocol",
  "aisub2api-providers",
  "anyhow",
  "async-trait",

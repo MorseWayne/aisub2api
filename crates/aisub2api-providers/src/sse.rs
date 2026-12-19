@@ -1,12 +1,11 @@
-use aisub2api_core::SseEvent;
+use aisub2api_protocol::SseEvent;
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 
 use crate::http::{fmt_reqwest_err, next_upstream_stream_item};
 use crate::provider::ProviderError;
 
-/// Stream native Messages events with the same completion boundary for
-/// Anthropic and Copilot. A clean HTTP EOF alone does not complete a message.
+/// Stream native Anthropic events. A clean HTTP EOF alone does not complete a message.
 pub(crate) fn stream_anthropic_response(
     response: reqwest::Response,
     max_sse_frame_bytes: u64,

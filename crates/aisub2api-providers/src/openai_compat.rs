@@ -1,4 +1,5 @@
 use aisub2api_core::*;
+use aisub2api_protocol::messages::*;
 use serde_json::{Value, json};
 use tracing::{Level, debug, enabled, info};
 
@@ -161,58 +162,75 @@ pub(crate) fn default_adaptive_reasoning_effort(model: &str) -> &'static str {
 }
 
 pub(crate) fn apply_openai_intent(mut request: MessagesRequest) -> MessagesRequest {
-    let intent = intent(&request).map(str::to_string);
-    if let Some(fast_model) = intent
-        .as_deref()
-        .and_then(|intent| fast_model_for(intent, &request.model))
-    {
-        request.model = fast_model.to_string();
-    }
-    apply_reasoning_effort(&mut request, intent.as_deref());
+    plan_messages_effort(&mut request, None, false);
     request
 }
 
-fn fast_model_for(intent: &str, model: &str) -> Option<&'static str> {
-    if !matches!(intent, "fast" | "quick_reply" | "summarization") {
-        return None;
-    }
-    if model.starts_with("gpt-5.6") {
-        Some("gpt-5.6-luna")
-    } else if model.starts_with("gpt-5.5")
-        || model.starts_with("gpt-5.4")
-        || model.starts_with("gpt-5")
-    {
-        Some("gpt-5.4-mini")
-    } else {
-        None
-    }
-}
-
-fn apply_reasoning_effort(request: &mut MessagesRequest, intent: Option<&str>) {
-    if request.extra.contains_key("reasoning")
-        || request.extra.contains_key("reasoning_effort")
-        || request.thinking.is_some()
-    {
+/// Explicit choices are validated by the engine. Hints and generated
+/// defaults may select only a concrete level in the effective catalog.
+pub(crate) fn plan_messages_effort(
+    request: &mut MessagesRequest,
+    model: Option<&ModelInfo>,
+    responses: bool,
+) {
+    if request.extra.contains_key("reasoning") || request.extra.contains_key("reasoning_effort") {
         return;
     }
-
-    let effort = match intent {
-        Some("fast" | "quick_reply" | "summarization") if is_gpt_6_astra(&request.model) => {
-            Some("low")
+    let catalog = model
+        .map(|m| m.capabilities.limits.reasoning_effort_levels.as_slice())
+        .unwrap_or_default();
+    let has = |effort: &str| catalog.iter().any(|e| e == effort);
+    let preferred = if request.thinking.is_some() {
+        if !responses {
+            return;
         }
-        Some("fast" | "quick_reply" | "summarization") => Some("none"),
-        Some("deep_think" | "reasoning") => highest_reasoning_effort(&request.model),
-        Some("tool_use" | "agent") if supports_reasoning_effort(&request.model, "medium") => {
-            Some("medium")
+        request_reasoning_effort(request)
+    } else {
+        match intent(request) {
+            Some("fast" | "quick_reply" | "summarization") => Some(
+                if is_gpt_6_astra(&request.model) {
+                    "low"
+                } else {
+                    "none"
+                }
+                .to_owned(),
+            ),
+            Some("deep_think" | "reasoning") => {
+                if catalog.is_empty() {
+                    highest_reasoning_effort(&request.model).map(str::to_owned)
+                } else {
+                    Some("max".into())
+                }
+            }
+            Some("tool_use" | "agent")
+                if has("medium") || supports_reasoning_effort(&request.model, "medium") =>
+            {
+                Some("medium".into())
+            }
+            _ => None,
         }
-        _ => None,
     };
-
-    if let Some(effort) = effort {
-        request
-            .extra
-            .insert("reasoning_effort".to_string(), json!(effort));
-    }
+    let Some(preferred) = preferred else { return };
+    let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let effective = if catalog.is_empty() || has(&preferred) {
+        preferred
+    } else {
+        let Some(start) = order.iter().position(|e| *e == preferred) else {
+            return;
+        };
+        let Some(best) = order[..=start]
+            .iter()
+            .rev()
+            .chain(&order[start + 1..])
+            .find(|e| has(e))
+        else {
+            return;
+        };
+        best.to_string()
+    };
+    request
+        .extra
+        .insert("reasoning_effort".into(), json!(effective));
 }
 
 pub(crate) fn highest_reasoning_effort(model: &str) -> Option<&'static str> {
@@ -381,7 +399,7 @@ pub(crate) fn openai_model_info(model_id: &str) -> ModelInfo {
                 ..Default::default()
             },
             responses: supports_responses(model_id)
-                .then(|| ResponsesCapabilities::streaming_stateless(CapabilityState::Supported)),
+                .then(|| ResponsesCapabilities::stateless(CapabilityState::Supported)),
             supported_parameters: openai_supported_parameters(model_id, supports_reasoning),
         },
     }
@@ -440,10 +458,6 @@ struct PayloadBreakdown {
     tool_call_bytes: usize,
     tool_output_bytes: usize,
     instructions_bytes: usize,
-    truncated_text_items: usize,
-    truncated_text_bytes_saved: usize,
-    truncated_tool_output_items: usize,
-    truncated_tool_output_bytes_saved: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -462,10 +476,7 @@ pub(crate) struct RequestObservability {
     largest_tool_schema_bytes: usize,
     largest_tool_name: String,
     top_tool_schema_bytes: String,
-    history_payload_budget_bytes: usize,
-    history_payload_bytes_after: usize,
-    history_payload_bytes_before: usize,
-    history_payload_budget_used_per_mille: usize,
+    history_payload_bytes: usize,
     text_items: usize,
     thinking_items: usize,
     function_call_items: usize,
@@ -476,10 +487,6 @@ pub(crate) struct RequestObservability {
     tool_call_bytes: usize,
     tool_output_bytes: usize,
     instructions_bytes: usize,
-    truncated_text_items: usize,
-    truncated_text_bytes_saved: usize,
-    truncated_tool_output_items: usize,
-    truncated_tool_output_bytes_saved: usize,
 }
 
 pub(crate) fn request_observability(body: &Value) -> RequestObservability {
@@ -489,11 +496,7 @@ pub(crate) fn request_observability(body: &Value) -> RequestObservability {
         .and_then(Value::as_str)
         .unwrap_or("?")
         .to_string();
-    let history_payload_bytes_after = breakdown.text_bytes + breakdown.tool_output_bytes;
-    let history_payload_bytes_before = history_payload_bytes_after
-        + breakdown.truncated_text_bytes_saved
-        + breakdown.truncated_tool_output_bytes_saved;
-    let history_payload_budget_bytes = history_payload_budget_bytes_for_stats(&model);
+    let history_payload_bytes = breakdown.text_bytes + breakdown.tool_output_bytes;
     let tools = tools_schema_breakdown(body);
     RequestObservability {
         model,
@@ -503,10 +506,7 @@ pub(crate) fn request_observability(body: &Value) -> RequestObservability {
             .or_else(|| body.get("messages"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        has_tools: body
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty()),
+        has_tools: tools.count > 0,
         has_parallel_tool_calls: body.get("parallel_tool_calls").is_some(),
         has_reasoning: body.get("reasoning").is_some(),
         has_include: body.get("include").is_some(),
@@ -517,11 +517,7 @@ pub(crate) fn request_observability(body: &Value) -> RequestObservability {
         largest_tool_schema_bytes: tools.largest_schema_bytes,
         largest_tool_name: tools.largest_name,
         top_tool_schema_bytes: tools.top_schema_bytes,
-        history_payload_budget_bytes,
-        history_payload_bytes_after,
-        history_payload_bytes_before,
-        history_payload_budget_used_per_mille: history_payload_bytes_after * 1000
-            / history_payload_budget_bytes.max(1),
+        history_payload_bytes,
         text_items: breakdown.text_items,
         thinking_items: breakdown.thinking_items,
         function_call_items: breakdown.function_call_items,
@@ -532,10 +528,6 @@ pub(crate) fn request_observability(body: &Value) -> RequestObservability {
         tool_call_bytes: breakdown.tool_call_bytes,
         tool_output_bytes: breakdown.tool_output_bytes,
         instructions_bytes: breakdown.instructions_bytes,
-        truncated_text_items: breakdown.truncated_text_items,
-        truncated_text_bytes_saved: breakdown.truncated_text_bytes_saved,
-        truncated_tool_output_items: breakdown.truncated_tool_output_items,
-        truncated_tool_output_bytes_saved: breakdown.truncated_tool_output_bytes_saved,
     }
 }
 
@@ -599,21 +591,6 @@ fn value_contains_marker(value: &Value, markers: &[&str]) -> bool {
     }
 }
 
-fn history_payload_budget_bytes_for_stats(model: &str) -> usize {
-    let model = model.to_ascii_lowercase();
-    if model.contains("mini") || model.contains("small") || model.contains("flash") {
-        256 * 1024
-    } else if model.contains("gpt-5")
-        || model.contains("o3")
-        || model.contains("o4")
-        || is_gpt_6_astra(&model)
-    {
-        1024 * 1024
-    } else {
-        512 * 1024
-    }
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ToolsSchemaBreakdown {
     count: usize,
@@ -624,11 +601,23 @@ struct ToolsSchemaBreakdown {
 }
 
 fn tools_schema_breakdown(body: &Value) -> ToolsSchemaBreakdown {
-    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+    let catalogs = body
+        .get("tools")
+        .into_iter()
+        .chain(
+            body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["type"] == "additional_tools")
+                .filter_map(|v| v.get("tools")),
+        )
+        .filter_map(Value::as_array);
+    let tools: Vec<_> = catalogs.flatten().collect();
+    if tools.is_empty() {
         return ToolsSchemaBreakdown::default();
-    };
-
-    let schema_bytes = serde_json::to_vec(tools).map_or(0, |bytes| bytes.len());
+    }
+    let schema_bytes = serde_json::to_vec(&tools).map_or(0, |bytes| bytes.len());
     let mut entries = tools
         .iter()
         .map(|tool| {
@@ -711,7 +700,6 @@ fn add_responses_item_breakdown(item: &Value, breakdown: &mut PayloadBreakdown) 
             breakdown.function_output_items += 1;
             if let Some(output) = item.get("output").and_then(Value::as_str) {
                 breakdown.tool_output_bytes += output.len();
-                add_truncation_breakdown(output, breakdown);
             }
         }
         _ => add_message_content_breakdown(item, breakdown),
@@ -746,33 +734,8 @@ fn add_message_content_breakdown(item: &Value, breakdown: &mut PayloadBreakdown)
 }
 
 fn add_text_or_thinking_bytes(text: &str, breakdown: &mut PayloadBreakdown) {
-    add_truncation_breakdown(text, breakdown);
     breakdown.text_items += 1;
     breakdown.text_bytes += text.len();
-}
-
-fn add_truncation_breakdown(text: &str, breakdown: &mut PayloadBreakdown) {
-    if text.starts_with("[text content truncated:") {
-        breakdown.truncated_text_items += 1;
-        if let Some(original_bytes) = truncated_original_bytes(text) {
-            breakdown.truncated_text_bytes_saved += original_bytes.saturating_sub(text.len());
-        }
-    } else if text.starts_with("[tool output truncated:")
-        || text.starts_with("ERROR: [tool output truncated:")
-    {
-        breakdown.truncated_tool_output_items += 1;
-        if let Some(original_bytes) = truncated_original_bytes(text) {
-            breakdown.truncated_tool_output_bytes_saved +=
-                original_bytes.saturating_sub(text.len());
-        }
-    }
-}
-
-fn truncated_original_bytes(text: &str) -> Option<usize> {
-    text.split("original_bytes=")
-        .nth(1)
-        .and_then(|rest| rest.split([',', ']']).next())
-        .and_then(|bytes| bytes.parse().ok())
 }
 
 pub(crate) fn log_request_observability(
@@ -805,10 +768,7 @@ pub(crate) fn log_request_observability(
         largest_tool_schema_bytes = stats.largest_tool_schema_bytes,
         largest_tool_name = %stats.largest_tool_name,
         top_tool_schema_bytes = %stats.top_tool_schema_bytes,
-        history_payload_budget_bytes = stats.history_payload_budget_bytes,
-        history_payload_bytes_after = stats.history_payload_bytes_after,
-        history_payload_bytes_before = stats.history_payload_bytes_before,
-        history_payload_budget_used_per_mille = stats.history_payload_budget_used_per_mille,
+        history_payload_bytes = stats.history_payload_bytes,
         text_items = stats.text_items,
         thinking_items = stats.thinking_items,
         function_call_items = stats.function_call_items,
@@ -819,10 +779,6 @@ pub(crate) fn log_request_observability(
         tool_call_bytes = stats.tool_call_bytes,
         tool_output_bytes = stats.tool_output_bytes,
         instructions_bytes = stats.instructions_bytes,
-        truncated_text_items = stats.truncated_text_items,
-        truncated_text_bytes_saved = stats.truncated_text_bytes_saved,
-        truncated_tool_output_items = stats.truncated_tool_output_items,
-        truncated_tool_output_bytes_saved = stats.truncated_tool_output_bytes_saved,
         "Provider request payload stats"
     );
 }
@@ -850,20 +806,13 @@ pub(crate) fn log_compact_request_observability(
         largest_tool_schema_bytes = stats.largest_tool_schema_bytes,
         largest_tool_name = %stats.largest_tool_name,
         top_tool_schema_bytes = %stats.top_tool_schema_bytes,
-        history_payload_budget_bytes = stats.history_payload_budget_bytes,
-        history_payload_bytes_after = stats.history_payload_bytes_after,
-        history_payload_bytes_before = stats.history_payload_bytes_before,
-        history_payload_budget_used_per_mille = stats.history_payload_budget_used_per_mille,
+        history_payload_bytes = stats.history_payload_bytes,
         text_items = stats.text_items,
         function_output_items = stats.function_output_items,
         largest_item_bytes = stats.largest_item_bytes,
         text_bytes = stats.text_bytes,
         tool_output_bytes = stats.tool_output_bytes,
         instructions_bytes = stats.instructions_bytes,
-        truncated_text_items = stats.truncated_text_items,
-        truncated_text_bytes_saved = stats.truncated_text_bytes_saved,
-        truncated_tool_output_items = stats.truncated_tool_output_items,
-        truncated_tool_output_bytes_saved = stats.truncated_tool_output_bytes_saved,
         "Compact request payload stats"
     );
 }
@@ -904,7 +853,7 @@ mod tests {
             .capabilities
             .responses
             .expect("Responses capability details");
-        assert_eq!(responses.streaming, ResponsesStreamingMode::Required);
+        assert_eq!(responses.streaming, ResponsesStreamingMode::Optional);
         assert_eq!(responses.stateful, CapabilityState::Unsupported);
         assert_eq!(responses.storage, CapabilityState::Unsupported);
         assert!(responses.unsupported_parameters.is_empty());
@@ -1028,31 +977,11 @@ mod tests {
             "[tool output truncated: original_bytes=2000, max_historical_tool_output_bytes=4096]"
                 .len()
         );
-        assert_eq!(stats.truncated_text_items, 1);
-        assert_eq!(
-            stats.truncated_text_bytes_saved,
-            1000 - "[text content truncated: original_bytes=1000, max_historical_text_bytes=32768]"
-                .len()
-        );
-        assert_eq!(stats.truncated_tool_output_items, 1);
-        assert_eq!(
-            stats.truncated_tool_output_bytes_saved,
-            2000 - "[tool output truncated: original_bytes=2000, max_historical_tool_output_bytes=4096]"
-                .len()
-        );
         assert_eq!(stats.instructions_bytes, "system text".len());
-        assert_eq!(stats.history_payload_budget_bytes, 256 * 1024);
         assert_eq!(
-            stats.history_payload_bytes_after,
+            stats.history_payload_bytes,
             stats.text_bytes + stats.tool_output_bytes
         );
-        assert_eq!(
-            stats.history_payload_bytes_before,
-            stats.history_payload_bytes_after
-                + stats.truncated_text_bytes_saved
-                + stats.truncated_tool_output_bytes_saved
-        );
-        assert_eq!(stats.history_payload_budget_used_per_mille, 0);
         assert_eq!(stats.thinking_bytes, 0);
         assert!(stats.tool_call_bytes > 0);
         assert!(stats.largest_item_bytes > 0);
@@ -1142,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn intent_fast_selects_fast_model_and_disables_reasoning() {
+    fn intent_fast_keeps_bound_model_and_disables_reasoning() {
         let req = MessagesRequest {
             model: "gpt-5.5".to_string(),
             system: None,
@@ -1165,7 +1094,7 @@ mod tests {
 
         let req = apply_openai_intent(req);
 
-        assert_eq!(req.model, "gpt-5.4-mini");
+        assert_eq!(req.model, "gpt-5.5");
         assert_eq!(
             req.extra.get("reasoning_effort").and_then(Value::as_str),
             Some("none")
@@ -1173,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_56_fast_intent_selects_luna() {
+    fn gpt_56_fast_intent_keeps_requested_model() {
         let mut req = MessagesRequest {
             model: "gpt-5.6-sol".to_string(),
             system: None,
@@ -1193,7 +1122,7 @@ mod tests {
 
         req = apply_openai_intent(req);
 
-        assert_eq!(req.model, "gpt-5.6-luna");
+        assert_eq!(req.model, "gpt-5.6-sol");
         assert_eq!(
             req.extra.get("reasoning_effort").and_then(Value::as_str),
             Some("none")
@@ -1201,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn request_log_info_reports_intent_reasoning_and_model_rewrite() {
+    fn request_log_info_reports_intent_reasoning_and_bound_model() {
         let req = MessagesRequest {
             model: "gpt-5.5".to_string(),
             system: None,
@@ -1224,7 +1153,7 @@ mod tests {
 
         let info = openai_request_log_info(&req);
 
-        assert_eq!(info.model, "gpt-5.4-mini");
+        assert_eq!(info.model, "gpt-5.5");
         assert_eq!(info.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(info.reasoning_source, "intent:fast");
     }
@@ -1255,7 +1184,7 @@ mod tests {
 
         let info = openai_request_log_info(&req);
 
-        assert_eq!(info.model, "gpt-5.4-mini");
+        assert_eq!(info.model, "gpt-5.5");
         assert_eq!(info.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(info.reasoning_source, "explicit:reasoning_effort");
     }

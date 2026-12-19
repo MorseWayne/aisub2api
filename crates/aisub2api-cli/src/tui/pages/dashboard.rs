@@ -214,7 +214,6 @@ fn dashboard_oauth_account_rows(app: &App) -> Vec<DashboardOAuthAccountRow<'_>> 
 fn oauth_type_short_label(provider_type: &ProviderType) -> &str {
     match provider_type {
         ProviderType::ChatGPT => "ChatGPT",
-        ProviderType::Copilot => "Copilot",
         other => other.display_name(),
     }
 }
@@ -992,7 +991,6 @@ mod tests {
             base_url: provider_type.default_base_url().to_string(),
             proxy: String::new(),
             provider_type: Some(provider_type),
-            copilot: None,
             chatgpt: None,
             runtime: Default::default(),
             reasoning_markers: Default::default(),
@@ -1039,30 +1037,19 @@ mod tests {
             .insert("chatgpt-work".into(), test_provider(ProviderType::ChatGPT));
         settings
             .providers
-            .insert("copilot".into(), test_provider(ProviderType::Copilot));
-        settings
-            .providers
             .insert("openai".into(), test_provider(ProviderType::OpenAI));
 
         let mut app = App::new(settings);
-        app.oauth_accounts = vec![
-            CachedOAuthAccount {
-                provider_type: ProviderType::ChatGPT,
-                summary: "alice@example.com".into(),
-            },
-            CachedOAuthAccount {
-                provider_type: ProviderType::Copilot,
-                summary: "not signed in".into(),
-            },
-        ];
+        app.oauth_accounts = vec![CachedOAuthAccount {
+            provider_type: ProviderType::ChatGPT,
+            summary: "alice@example.com".into(),
+        }];
 
         for (width, height) in [(120, 32), (80, 24)] {
             let content = render_buffer_text(&app, width, height);
             assert!(content.contains("OAuth Accounts"), "{width}x{height}");
             assert!(content.contains("alice@example.com"), "{width}x{height}");
             assert!(content.contains("shared (2"), "{width}x{height}");
-            assert!(content.contains("Copilot"), "{width}x{height}");
-            assert!(content.contains("not signed in"), "{width}x{height}");
             assert!(content.contains("Overview"), "{width}x{height}");
             assert!(content.contains("Live Metrics"), "{width}x{height}");
             assert!(content.contains("Server"), "{width}x{height}");
@@ -1126,15 +1113,6 @@ mod tests {
         );
         assert_eq!(summary, "very-long-acc…");
         assert_eq!(suffix, None);
-
-        let (summary, suffix) = format_dashboard_oauth_account_parts(
-            &ProviderType::Copilot,
-            "octocat",
-            &["copilot".into(), "copilot-work".into()],
-            26,
-        );
-        assert_eq!(summary, "octocat");
-        assert_eq!(suffix.as_deref(), Some(" · shared (2)"));
     }
 
     #[test]

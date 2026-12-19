@@ -7,9 +7,9 @@ use tracing::warn;
 
 use super::{
     ChatGptPreparedRequest, ChatGptProvider, ChatGptSseRequestContext, ChatGptSseStreamContext,
-    ChatGptToken, UpstreamRetryBudget, map_upstream_response,
+    ChatGptToken, map_upstream_response,
 };
-use crate::provider::{NativeProviderEvent, ProviderError, ProviderEvent};
+use crate::provider::{ProviderError, ProviderEvent};
 
 const STARTUP_WINDOW: Duration = Duration::from_secs(5);
 const MAX_STAGED_EVENTS: usize = 64;
@@ -64,12 +64,12 @@ pub(super) async fn chat_via_sse(
     mut prepared: ChatGptPreparedRequest,
     mut token: ChatGptToken,
 ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-    let mut budget = UpstreamRetryBudget::new(provider.request_policy);
+    let mut budget = prepared.attempts.clone();
     let mut auth_refreshed = false;
     let mut deadline = None;
     loop {
         let response = provider
-            .send_responses_request_with_prompt_too_long_retry_and_headers(
+            .send_responses_http(
                 &mut prepared.body,
                 &token,
                 ChatGptSseRequestContext {
@@ -83,24 +83,24 @@ pub(super) async fn chat_via_sse(
                 Some(&mut budget),
             )
             .await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && !auth_refreshed {
-            token = match provider.auth.force_refresh_token().await {
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && !auth_refreshed
+            && budget.reserve_refresh()
+        {
+            token = match provider.auth.refresh_rejected(&token).await {
                 Ok(token) => token,
                 Err(error) => {
                     if error.is_authentication() {
-                        provider.auth.clear_token().await;
+                        provider.auth.clear_rejected(&token).await;
                     }
                     return Err(error);
                 }
             };
             auth_refreshed = true;
-            // Preserve the existing one-time credential renewal, independently
-            // of transient recovery. Subsequent stream/HTTP retries share this budget.
-            budget = UpstreamRetryBudget::new(provider.request_policy);
             continue;
         }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            provider.auth.clear_token().await;
+        if auth_refreshed && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            provider.auth.clear_rejected(&token).await;
         }
         if !response.status().is_success() {
             return Err(map_upstream_response(response).await);
@@ -177,7 +177,7 @@ async fn stage_startup(
 /// Tools, encrypted reasoning, successful terminals and unknown events commit
 /// the stream even when their normalized output happens to be empty.
 fn is_initialization_event(event: &ProviderEvent) -> bool {
-    let Some(NativeProviderEvent::OpenAiResponses(event)) = event.native_event() else {
+    let Some(event) = event.response() else {
         return false;
     };
     let data = &event.data;

@@ -15,12 +15,10 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::provider::{ProviderError, UpstreamErrorHeader, UpstreamErrorMetadata};
-use aisub2api_config::settings::{
-    ProviderRequestConfig, ProviderRetryConfig, ProviderRuntimeConfig,
-};
+use aisub2api_config::settings::ProviderRuntimeConfig;
 use chrono::DateTime;
 use futures::StreamExt;
 use reqwest::{
@@ -29,15 +27,12 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tracing::warn;
 
 const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_UPSTREAM_ERROR_PREVIEW_BYTES: usize = 2048;
 const MAX_SAFE_UPSTREAM_HEADER_VALUE_BYTES: usize = 512;
-const MAX_SEND_ATTEMPTS: usize = 3;
-const BASE_RETRY_DELAY: Duration = Duration::from_millis(200);
-const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(5);
 const UPSTREAM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UPSTREAM_ERROR_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_SUCCESS_BODY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -88,99 +83,9 @@ impl ResponsePayloadLimits {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct UpstreamRequestPolicy {
-    pub max_attempts: usize,
-    pub attempt_timeout: Option<Duration>,
-    pub base_retry_delay: Duration,
-    pub connection_max_attempts: usize,
-    pub connection_base_retry_delay: Duration,
-    pub connection_max_retry_delay: Duration,
-    pub retry_network_errors: bool,
-    pub retry_timeout_errors: bool,
-    pub retry_rate_limits: bool,
-    pub retry_transient_statuses: bool,
-}
-
-impl Default for UpstreamRequestPolicy {
-    fn default() -> Self {
-        Self {
-            max_attempts: MAX_SEND_ATTEMPTS,
-            attempt_timeout: None,
-            base_retry_delay: BASE_RETRY_DELAY,
-            connection_max_attempts: MAX_SEND_ATTEMPTS,
-            connection_base_retry_delay: BASE_RETRY_DELAY,
-            connection_max_retry_delay: MAX_RETRY_AFTER_DELAY,
-            retry_network_errors: true,
-            retry_timeout_errors: true,
-            retry_rate_limits: true,
-            retry_transient_statuses: true,
-        }
-    }
-}
-
-impl UpstreamRequestPolicy {
-    pub fn from_runtime_config(config: &ProviderRuntimeConfig) -> Self {
-        Self::default().with_runtime_config(config)
-    }
-
-    pub fn with_runtime_config(mut self, config: &ProviderRuntimeConfig) -> Self {
-        self.apply_retry_config(&config.retry);
-        self.apply_request_config(&config.request);
-        self
-    }
-
-    fn apply_retry_config(&mut self, retry: &ProviderRetryConfig) {
-        if let Some(max_attempts) = retry.max_attempts {
-            self.max_attempts = max_attempts;
-            if retry.connection_max_attempts.is_none() {
-                self.connection_max_attempts = max_attempts;
-            }
-        }
-        if let Some(base_delay_ms) = retry.base_delay_ms {
-            self.base_retry_delay = Duration::from_millis(base_delay_ms);
-            if retry.connection_base_delay_ms.is_none() {
-                self.connection_base_retry_delay = Duration::from_millis(base_delay_ms);
-            }
-        }
-        if let Some(max_attempts) = retry.connection_max_attempts {
-            self.connection_max_attempts = max_attempts;
-        }
-        if let Some(base_delay_ms) = retry.connection_base_delay_ms {
-            self.connection_base_retry_delay = Duration::from_millis(base_delay_ms);
-        }
-        if let Some(max_delay_ms) = retry.connection_max_delay_ms {
-            self.connection_max_retry_delay = Duration::from_millis(max_delay_ms);
-        }
-        if let Some(retry_network_errors) = retry.network_errors {
-            self.retry_network_errors = retry_network_errors;
-        }
-        if let Some(retry_timeout_errors) = retry.timeout_errors {
-            self.retry_timeout_errors = retry_timeout_errors;
-        }
-        if let Some(retry_rate_limits) = retry.rate_limits {
-            self.retry_rate_limits = retry_rate_limits;
-        }
-        if let Some(retry_transient_statuses) = retry.transient_statuses {
-            self.retry_transient_statuses = retry_transient_statuses;
-        }
-    }
-
-    fn apply_request_config(&mut self, request: &ProviderRequestConfig) {
-        if let Some(attempt_timeout_seconds) = request.attempt_timeout_seconds {
-            self.attempt_timeout = Some(Duration::from_secs(attempt_timeout_seconds));
-        }
-    }
-
-    fn max_attempts(self) -> usize {
-        self.max_attempts.max(1)
-    }
-
-    fn connection_max_attempts(self) -> usize {
-        self.connection_max_attempts.max(1)
-    }
-}
-
+#[cfg(test)]
+use aisub2api_engine::retry::connection_retry_delay;
+pub use aisub2api_engine::retry::{UpstreamRequestPolicy, UpstreamRetryBudget};
 #[derive(Debug)]
 struct SendAttemptError {
     error: ProviderError,
@@ -255,10 +160,25 @@ where
         .map_err(|_| ProviderError::Timeout)
 }
 
+/// One call to send must correspond to exactly one authorized submission.
+/// Redirect chains and transparent HTTP/2 retries bypass the attempt ledger.
+pub fn upstream_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 pub async fn send_upstream_request(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, ProviderError> {
     send_upstream_request_with_policy(request, UpstreamRequestPolicy::default()).await
+}
+
+pub(crate) async fn send_generation(
+    request: reqwest::RequestBuilder,
+    mut budget: UpstreamRetryBudget,
+) -> Result<reqwest::Response, ProviderError> {
+    send_upstream_request_with_budget(request, &mut budget, None, || {}).await
 }
 
 pub async fn send_upstream_request_with_policy(
@@ -269,134 +189,76 @@ pub async fn send_upstream_request_with_policy(
         .await
 }
 
-/// A request's shared HTTP and pre-output stream retry allowance.
-pub(crate) struct UpstreamRetryBudget {
-    policy: UpstreamRequestPolicy,
-    attempts: usize,
-    connection_attempts: usize,
-    pub(crate) last_attempt_elapsed_ms: u64,
-}
-
-impl UpstreamRetryBudget {
-    pub(crate) fn new(policy: UpstreamRequestPolicy) -> Self {
-        Self {
-            policy,
-            attempts: 0,
-            connection_attempts: 0,
-            last_attempt_elapsed_ms: 0,
-        }
-    }
-
-    pub(crate) fn has_request_attempts_remaining(&self) -> bool {
-        self.attempts < self.policy.max_attempts()
-    }
-
-    pub(crate) fn overload_retry_delay(&self, error: &ProviderError) -> Option<Duration> {
-        let ProviderError::Overloaded { retry_after, .. } = error.without_upstream_metadata()
-        else {
-            return None;
-        };
-        if !self.policy.retry_transient_statuses || self.attempts >= self.policy.max_attempts() {
-            return None;
-        }
-        let delay = retry_after.map(Duration::from_secs).unwrap_or_else(|| {
-            self.policy
-                .base_retry_delay
-                .saturating_mul(self.attempts as u32)
-        });
-        (delay <= MAX_RETRY_AFTER_DELAY).then_some(delay)
-    }
-}
-
 pub(crate) async fn send_upstream_request_with_budget(
     request: reqwest::RequestBuilder,
     budget: &mut UpstreamRetryBudget,
     request_id: Option<u64>,
     on_buffered_attempt: impl Fn(),
 ) -> Result<reqwest::Response, ProviderError> {
-    let policy = budget.policy;
-    let max_attempts = policy.max_attempts();
-    let connection_max_attempts = policy.connection_max_attempts();
-    loop {
-        let Some(next_request) = request.try_clone() else {
-            budget.attempts += 1;
-            let started = Instant::now();
-            let result = send_once(request, policy.attempt_timeout).await;
-            budget.last_attempt_elapsed_ms = started.elapsed().as_millis() as u64;
-            return result;
-        };
-
-        // Only a valid, replayable request can submit the measured buffered body.
-        on_buffered_attempt();
-        let started = Instant::now();
-        let detailed = send_once_detailed(next_request, policy.attempt_timeout).await;
-        budget.last_attempt_elapsed_ms = started.elapsed().as_millis() as u64;
-        if detailed
-            .as_ref()
-            .is_err_and(|error| error.connection_failed)
-        {
-            budget.connection_attempts += 1;
-            let response = detailed.map_err(|error| error.error);
-            if budget.connection_attempts >= connection_max_attempts || !policy.retry_network_errors
-            {
-                return response;
-            }
-            warn_retrying_upstream_request(
-                request_id,
-                budget.last_attempt_elapsed_ms,
-                budget.connection_attempts,
-                connection_max_attempts,
-                &response,
-            );
-            sleep(connection_retry_delay(budget.connection_attempts, policy)).await;
-            continue;
-        }
-
-        budget.attempts += 1;
-        let mut response = detailed.map_err(|error| error.error);
-        if budget.attempts >= max_attempts || !should_retry_result(&response, policy) {
-            return response;
-        }
-
-        // Long server delays belong to the caller's retry schedule. Do not
-        // shorten them and retry early, or hold this request open indefinitely.
-        if response
-            .as_ref()
-            .ok()
-            .and_then(retry_after_delay)
-            .is_some_and(|delay| delay > MAX_RETRY_AFTER_DELAY)
-        {
-            return response;
-        }
-        if let Ok(response) = &mut response
-            && response.status() == StatusCode::TOO_MANY_REQUESTS
-            && let Ok(body) = timeout(
-                UPSTREAM_ERROR_BODY_IDLE_TIMEOUT,
-                read_limited_response_text(response, MAX_UPSTREAM_ERROR_BODY_BYTES),
-            )
-            .await
-            && is_non_retryable_rate_limit_error_body(&body)
-        {
-            return Err(map_upstream_error_body(429, response.headers(), body));
-        }
-        warn_retrying_upstream_request(
-            request_id,
-            budget.last_attempt_elapsed_ms,
-            budget.attempts,
-            max_attempts,
-            &response,
-        );
-        sleep(retry_delay(budget.attempts, response.as_ref().ok(), policy)).await;
-    }
-}
-
-async fn send_once(
-    request: reqwest::RequestBuilder,
-    attempt_timeout: Option<Duration>,
-) -> Result<reqwest::Response, ProviderError> {
-    send_once_detailed(request, attempt_timeout)
+    use aisub2api_engine::retry::Attempt;
+    let policy = budget.policy();
+    let shared = budget.clone();
+    let mut request = Some(request);
+    budget
+        .drive(
+            |attempt_id| {
+                tracing::debug!(?request_id, attempt_id, "starting upstream HTTP attempt");
+                let next = request
+                    .as_ref()
+                    .and_then(reqwest::RequestBuilder::try_clone);
+                let replayable = next.is_some();
+                let req = next.unwrap_or_else(|| request.take().expect("single use request"));
+                if replayable {
+                    on_buffered_attempt();
+                }
+                let shared = shared.clone();
+                async move {
+                    let detailed = send_once_detailed(req, policy.attempt_timeout).await;
+                    if !replayable
+                        || detailed
+                            .as_ref()
+                            .is_ok_and(|r| replay_forbidden(r.headers()))
+                    {
+                        shared.deny_replay();
+                    }
+                    if detailed.as_ref().is_ok_and(|r| r.status().is_redirection()) {
+                        return (
+                            Err(ProviderError::Network(
+                                "upstream redirect rejected, configure the final endpoint".into(),
+                            )),
+                            Attempt::Ambiguous,
+                        );
+                    }
+                    let decision = match &detailed {
+                        Err(e) if e.connection_failed => Attempt::NotConnected,
+                        Err(_) => Attempt::Ambiguous,
+                        Ok(reply) if should_retry_response(reply, policy) => {
+                            Attempt::Rejected(retry_after_delay(reply))
+                        }
+                        Ok(_) => Attempt::Accepted,
+                    };
+                    (detailed.map_err(|e| e.error), decision)
+                }
+            },
+            |mut result, elapsed, attempt, max| async move {
+                if let Ok(response) = &mut result
+                    && response.status() == StatusCode::TOO_MANY_REQUESTS
+                {
+                    let body = timeout(
+                        UPSTREAM_ERROR_BODY_IDLE_TIMEOUT,
+                        read_limited_response_text(response, MAX_UPSTREAM_ERROR_BODY_BYTES),
+                    )
+                    .await
+                    .map_err(|_| ProviderError::Timeout)?;
+                    if is_non_retryable_rate_limit_error_body(&body) {
+                        return Err(map_upstream_error_body(429, response.headers(), body));
+                    }
+                }
+                warn_retrying_upstream_request(request_id, elapsed, attempt, max, &result);
+                Ok(())
+            },
+        )
         .await
-        .map_err(|error| error.error)
 }
 
 async fn send_once_detailed(
@@ -548,38 +410,42 @@ fn warn_retrying_upstream_request(
     }
 }
 
+#[cfg(test)]
 fn should_retry_result(
     response: &Result<reqwest::Response, ProviderError>,
     policy: UpstreamRequestPolicy,
 ) -> bool {
     match response {
         Ok(response) => should_retry_response(response, policy),
-        Err(ProviderError::Timeout) => policy.retry_timeout_errors,
-        Err(ProviderError::Network(_)) => policy.retry_network_errors,
         Err(_) => false,
     }
 }
 
+pub(crate) fn replay_forbidden(headers: &HeaderMap) -> bool {
+    headers.get_all("x-should-retry").iter().any(|h| {
+        h.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false"))
+    })
+}
+
 fn should_retry_response(response: &reqwest::Response, policy: UpstreamRequestPolicy) -> bool {
-    if response.status() == StatusCode::TOO_MANY_REQUESTS {
-        return policy.retry_rate_limits
-            && !is_non_retryable_rate_limit_headers(response.headers());
+    if replay_forbidden(response.headers()) {
+        return false;
     }
-    should_retry_status(response.status(), policy)
-}
-
-fn should_retry_status(status: StatusCode, policy: UpstreamRequestPolicy) -> bool {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return policy.retry_rate_limits;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS
+        && is_non_retryable_rate_limit_headers(response.headers())
+    {
+        return false;
     }
-    policy.retry_transient_statuses && is_retryable_status(status)
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
-    status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::CONFLICT
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
+    let explicit = response
+        .headers()
+        .get_all("x-should-retry")
+        .iter()
+        .any(|v| {
+            v.to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
+        });
+    policy.retry_http(response.status(), explicit)
 }
 
 pub(crate) fn is_non_retryable_rate_limit_headers(headers: &HeaderMap) -> bool {
@@ -662,25 +528,6 @@ fn is_retryable_overload_status(status: u16) -> bool {
             || status == StatusCode::CONFLICT
             || status.is_server_error()
     })
-}
-
-fn retry_delay(
-    attempt: usize,
-    response: Option<&reqwest::Response>,
-    policy: UpstreamRequestPolicy,
-) -> Duration {
-    response
-        .and_then(retry_after_delay)
-        .unwrap_or_else(|| policy.base_retry_delay * attempt as u32)
-}
-
-fn connection_retry_delay(attempt: usize, policy: UpstreamRequestPolicy) -> Duration {
-    let exponent = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
-    let multiplier = 2_u32.checked_pow(exponent).unwrap_or(u32::MAX);
-    policy
-        .connection_base_retry_delay
-        .saturating_mul(multiplier)
-        .min(policy.connection_max_retry_delay)
 }
 
 fn retry_after_delay_secs(value: &str) -> Option<Duration> {
@@ -1157,13 +1004,20 @@ mod tests {
     }
 
     #[test]
-    fn retryable_statuses_include_transient_failures() {
-        assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
-        assert!(is_retryable_status(StatusCode::CONFLICT));
-        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
-        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
-        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+    fn ambiguous_http_responses_require_explicit_replay_advice() {
+        let policy = UpstreamRequestPolicy::default();
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::CONFLICT,
+        ] {
+            assert!(!policy.retry_http(status, false));
+            assert!(policy.retry_http(status, true));
+        }
+        assert!(policy.retry_http(StatusCode::TOO_MANY_REQUESTS, false));
+        assert!(policy.retry_http(StatusCode::SERVICE_UNAVAILABLE, false));
     }
 
     #[test]
@@ -1179,10 +1033,10 @@ mod tests {
 
     #[test]
     fn retryable_statuses_exclude_client_failures() {
-        assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
-        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
-        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
-        assert!(!is_retryable_status(StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(!UpstreamRequestPolicy::default().retry_http(StatusCode::BAD_REQUEST, true));
+        assert!(!UpstreamRequestPolicy::default().retry_http(StatusCode::UNAUTHORIZED, true));
+        assert!(!UpstreamRequestPolicy::default().retry_http(StatusCode::NOT_FOUND, true));
+        assert!(!UpstreamRequestPolicy::default().retry_http(StatusCode::PAYLOAD_TOO_LARGE, true));
     }
 
     #[test]
@@ -1216,10 +1070,10 @@ mod tests {
     }
 
     #[test]
-    fn timeout_and_network_errors_are_retryable() {
+    fn timeout_and_unknown_network_errors_are_not_replayable() {
         let policy = UpstreamRequestPolicy::default();
-        assert!(should_retry_result(&Err(ProviderError::Timeout), policy));
-        assert!(should_retry_result(
+        assert!(!should_retry_result(&Err(ProviderError::Timeout), policy));
+        assert!(!should_retry_result(
             &Err(ProviderError::Network("connection closed".to_string())),
             policy
         ));
@@ -1763,10 +1617,7 @@ mod tests {
             &Err(ProviderError::Network("connection closed".to_string())),
             policy
         ));
-        assert!(!should_retry_status(StatusCode::TOO_MANY_REQUESTS, policy));
-        assert!(!should_retry_status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            policy
-        ));
+        assert!(!policy.retry_http(StatusCode::TOO_MANY_REQUESTS, true));
+        assert!(!policy.retry_http(StatusCode::INTERNAL_SERVER_ERROR, true));
     }
 }

@@ -1,7 +1,8 @@
 use crate::openai_compat::{CompactRequestKind, classify_compact_request_body};
 use crate::provider::{ProviderError, ProviderEvent};
 use aisub2api_config::settings::ReasoningMarkerMode;
-use aisub2api_core::{MessagesRequest, ModelInfo};
+use aisub2api_core::ModelInfo;
+use aisub2api_protocol::messages::MessagesRequest;
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 
@@ -15,7 +16,7 @@ pub(super) struct CodexRequestContext<'a> {
     pub service_tier: Option<&'a str>,
     pub responses_lite: bool,
     pub model: Option<&'a ModelInfo>,
-    pub additional_instructions: Option<&'a str>,
+
     pub supports_reasoning_summary_parameter: bool,
     pub supports_parallel_tool_calls: bool,
 }
@@ -31,7 +32,7 @@ impl Default for CodexRequestContext<'_> {
             service_tier: None,
             responses_lite: false,
             model: None,
-            additional_instructions: None,
+
             supports_reasoning_summary_parameter: true,
             supports_parallel_tool_calls: true,
         }
@@ -105,9 +106,6 @@ pub(super) fn build_body_with_context(
     let mut body = crate::responses::convert_to_responses_with_context(
         request,
         crate::responses::ConversionContext {
-            provider_id: Some("chatgpt"),
-            model: context.model,
-            tool_conversion_mode: crate::responses::ToolConversionMode::CodexStandalone,
             supports_reasoning_summary_parameter: Some(
                 context.supports_reasoning_summary_parameter,
             ),
@@ -134,23 +132,7 @@ pub(super) fn build_body_with_context(
         if missing_instructions {
             object.insert("instructions".to_string(), json!(default_instructions));
         }
-        if let Some(additional) = context
-            .additional_instructions
-            .map(str::trim)
-            .filter(|instructions| !instructions.is_empty())
-        {
-            let existing = object
-                .get("instructions")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let instructions = if existing.is_empty() {
-                additional.to_string()
-            } else {
-                format!("{existing}\n\n{additional}")
-            };
-            object.insert("instructions".to_string(), json!(instructions));
-        }
-        apply_responses_lite_shape(object, context.responses_lite);
+        finalize_responses(object, context.responses_lite)?;
         apply_codex_metadata(object, request, context);
     }
     Ok(body)
@@ -220,7 +202,7 @@ fn apply_codex_request_options(
     }
 
     if let Some(verbosity) = codex_responses_verbosity(request) {
-        body.insert("text".to_string(), json!({ "verbosity": verbosity }));
+        body.entry("text").or_insert_with(|| json!({}))["verbosity"] = json!(verbosity);
     }
 }
 
@@ -344,15 +326,54 @@ fn codex_request_kind(kind: CompactRequestKind) -> &'static str {
     }
 }
 
-fn apply_responses_lite_shape(body: &mut Map<String, Value>, responses_lite: bool) {
-    if !responses_lite {
-        return;
+/// All three entry points reach this boundary after their source-specific
+/// defaults. Validate the destination before moving any fields into input.
+pub(super) fn finalize_responses(
+    body: &mut Map<String, Value>,
+    lite: bool,
+) -> Result<(), crate::provider::ProviderError> {
+    let invalid = |field: &str| {
+        crate::provider::ProviderError::InvalidRequest(format!("invalid Responses {field}"))
+    };
+    if let Some(Value::String(input)) = body.get_mut("input") {
+        let input = std::mem::take(input);
+        body.insert("input".into(), json!([{"role":"user","content":input}]));
     }
-
-    let tools = body
-        .remove("tools")
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default();
+    if body
+        .get("tools")
+        .is_some_and(|v| !v.is_null() && !v.is_array())
+    {
+        return Err(invalid("tools"));
+    }
+    super::normalize_chatgpt_native_tool_strict_defaults(body);
+    body.insert("stream".into(), json!(true));
+    if !lite {
+        return Ok(());
+    }
+    if body
+        .get("instructions")
+        .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        return Err(invalid("instructions"));
+    }
+    let items = body
+        .entry("input")
+        .or_insert_with(|| json!([]))
+        .as_array()
+        .ok_or_else(|| invalid("input"))?;
+    let prepared = items.iter().any(|v| v["type"] == "additional_tools");
+    if prepared
+        && body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Err(invalid("tools alongside additional_tools"));
+    }
+    let tools = match body.remove("tools") {
+        Some(Value::Array(tools)) => tools,
+        _ => Vec::new(),
+    };
     let (direct_tools, mut hosted_tools): (Vec<_>, Vec<_>) = tools.into_iter().partition(|tool| {
         matches!(
             tool.get("type").and_then(Value::as_str),
@@ -384,13 +405,23 @@ fn apply_responses_lite_shape(body: &mut Map<String, Value>, responses_lite: boo
             "content": [{"type": "input_text", "text": instructions}],
         }));
     }
-    let input = body
-        .entry("input".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(items) = input.as_array_mut() {
+    let items = body
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| invalid("input"))?;
+    if prepared {
+        prefix.remove(0);
+        let pos = usize::from(
+            items
+                .first()
+                .is_some_and(|item| item["type"] == "additional_tools"),
+        );
+        items.splice(pos..pos, prefix);
+    } else {
         prefix.append(items);
         *items = prefix;
     }
+    Ok(())
 }
 
 pub(super) fn codex_turn_metadata(body: &Value) -> Option<&str> {
@@ -503,10 +534,6 @@ fn insert_trimmed_string(object: &mut Map<String, Value>, key: &str, value: Opti
 }
 
 fn codex_responses_verbosity(request: &MessagesRequest) -> Option<&str> {
-    if !request.model.starts_with("gpt-5") {
-        return None;
-    }
-
     request
         .extra
         .get("verbosity")

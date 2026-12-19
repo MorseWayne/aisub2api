@@ -1,7 +1,6 @@
 use super::*;
-use aisub2api_core::{MessagesRequest, ModelInfo};
-use aisub2api_providers::{Provider, ProviderError, ProviderEvent};
-use futures::{StreamExt, stream::BoxStream};
+use aisub2api_core::ModelInfo;
+use aisub2api_providers::{Provider, ProviderError};
 use std::sync::{
     Mutex as StdMutex,
     atomic::{AtomicBool, Ordering},
@@ -50,11 +49,12 @@ impl Provider for CatalogProvider {
         }])
     }
 
-    async fn chat(
+    async fn send(
         &self,
-        _: MessagesRequest,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        Ok(futures::stream::empty().boxed())
+        _: aisub2api_engine::ExecutionPlan,
+        _: Option<aisub2api_engine::provider::ProviderRequestObserver>,
+    ) -> Result<aisub2api_engine::provider::UpstreamResponse, ProviderError> {
+        unreachable!()
     }
 }
 

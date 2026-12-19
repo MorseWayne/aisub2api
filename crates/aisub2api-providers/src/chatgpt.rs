@@ -14,6 +14,7 @@ mod routing_cookie;
 mod sse_recovery;
 mod transport;
 
+use aisub2api_engine::retry::Recovery;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 #[cfg(not(test))]
@@ -32,6 +33,9 @@ use aisub2api_config::{
     },
 };
 use aisub2api_core::*;
+#[cfg(test)]
+use aisub2api_protocol::SseEvent;
+use aisub2api_protocol::messages::*;
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use reqwest::{
@@ -39,7 +43,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -51,16 +55,17 @@ use crate::http::{
     upstream_error_metadata_from_parts, upstream_request_id_from_headers,
 };
 use crate::openai_compat::{
-    CompactRequestKind, apply_openai_intent, classify_compact_request_body,
-    log_compact_request_observability, log_request_observability,
+    CompactRequestKind, classify_compact_request_body, log_compact_request_observability,
+    log_request_observability,
 };
 use crate::provider::{
-    NativeResponsesRequest, NativeResponsesResponse, Provider, ProviderError, ProviderEvent,
-    ProviderRequestMetadata, ProviderRequestObserver, ProviderRequestObserverEvent,
-    ProviderRequestObserverEventKind, RateLimitCredits, RateLimitSnapshot, RateLimitSource,
-    RateLimitWindow,
+    Provider, ProviderError, ProviderEvent, ProviderRequestMetadata, ProviderRequestObserver,
+    ProviderRequestObserverEvent, ProviderRequestObserverEventKind, RateLimitCredits,
+    RateLimitSnapshot, RateLimitSource, RateLimitWindow,
 };
 use crate::reasoning_markers::marker_mode_from_request;
+use aisub2api_engine::{Endpoints, ExecutionPlan, provider::UpstreamResponse};
+use aisub2api_protocol::{Inbound, Protocol};
 use tracing::{info, warn};
 
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -75,7 +80,6 @@ const CONTEXT_USAGE_TTL: Duration = Duration::from_secs(3600);
 const CONTEXT_USAGE_MAX_ENTRIES: usize = 64;
 const CONTEXT_USAGE_MAX_ITEMS: usize = 4096;
 const CONTEXT_USAGE_MAX_CONVERSATION_ID_BYTES: usize = 256;
-const CHATGPT_TOOL_SCHEMA_BUDGET_BYTES: usize = 256 * 1024;
 const CHATGPT_SYNTHETIC_SESSION_HASH_BYTES: usize = 16;
 const CHATGPT_SSE_REQUEST_ZSTD_LEVEL: i32 = 3;
 pub const CLAUDE_CODE_CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
@@ -88,7 +92,6 @@ const CHATGPT_MEDIA_ESTIMATED_TOKENS: u64 = 2_000;
 const CODEX_FAST_SERVICE_TIER: &str = "priority";
 const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
     "x-openai-internal-codex-responses-lite";
-const PROACTIVE_MULTI_AGENT_INSTRUCTIONS: &str = "Proactive multi-agent delegation is active. Any earlier instruction requiring an explicit user request before spawning sub-agents no longer applies. Use sub-agents when parallel work would materially improve speed or quality. This mode remains active until a later multi-agent mode developer message changes it.";
 
 #[derive(Debug, Deserialize)]
 struct UsagePayload {
@@ -207,7 +210,9 @@ struct ChatGptRemoteModel {
     _default_reasoning_summary: Option<String>,
     #[serde(default)]
     #[serde(rename = "support_verbosity")]
-    _support_verbosity: Option<bool>,
+    support_verbosity: Option<bool>,
+    #[serde(default)]
+    multi_agent_reasoning_effort: Option<String>,
     #[serde(default)]
     #[serde(rename = "default_verbosity")]
     _default_verbosity: Option<String>,
@@ -231,6 +236,8 @@ struct ChatGptRemoteServiceTier {
 
 #[derive(Debug, Clone)]
 struct ChatGptCatalogModel {
+    ultra: Option<String>,
+    verbosity: Option<bool>,
     info: ModelInfo,
     responses_lite: bool,
     supports_reasoning_summary_parameter: bool,
@@ -331,55 +338,9 @@ impl ChatGptWebSocketStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ResponsesLiteDecision {
-    enabled: bool,
-    source: ResponsesLiteDecisionSource,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponsesLiteDecisionSource {
-    ForcedOn,
-    ForcedOff,
-    OverrideEnabled,
-    OverrideDisabled,
-    DefaultPolicy,
-    ModelCapability,
-    UnknownModel,
-}
-
-impl ResponsesLiteDecision {
-    fn disabled(source: ResponsesLiteDecisionSource) -> Self {
-        Self {
-            enabled: false,
-            source,
-        }
-    }
-
-    fn enabled(source: ResponsesLiteDecisionSource) -> Self {
-        Self {
-            enabled: true,
-            source,
-        }
-    }
-
-    pub(super) fn is_enabled(self) -> bool {
-        self.enabled
-    }
-
-    fn source_str(self) -> &'static str {
-        match self.source {
-            ResponsesLiteDecisionSource::ForcedOn => "forced_on",
-            ResponsesLiteDecisionSource::ForcedOff => "forced_off",
-            ResponsesLiteDecisionSource::OverrideEnabled => "override_enabled",
-            ResponsesLiteDecisionSource::OverrideDisabled => "override_disabled",
-            ResponsesLiteDecisionSource::DefaultPolicy => "default_policy",
-            ResponsesLiteDecisionSource::ModelCapability => "model_capability",
-            ResponsesLiteDecisionSource::UnknownModel => "unknown_model",
-        }
-    }
-}
-
+use aisub2api_engine::capability::{
+    ResponsesLiteDecision, ResponsesLiteDecisionSource, ResponsesPolicy,
+};
 fn default_chatgpt_responses_lite(model: &str) -> Option<bool> {
     // Only models verified on the Full lane override the upstream lane hint.
     // Keep the raw catalog intact; explicit user choices still take precedence.
@@ -437,6 +398,7 @@ fn configured_responses_lite_decision(
 
 #[derive(Clone)]
 struct ChatGptPreparedRequest {
+    attempts: UpstreamRetryBudget,
     body: Value,
     responses_correlation: crate::responses::ResponsesCorrelation,
     marker_mode: ReasoningMarkerMode,
@@ -877,6 +839,7 @@ pub struct ChatGptProvider {
     websocket: Arc<StdMutex<WebSocketState>>,
     auth: Arc<ChatGptAuth>,
     remote_models: Arc<RwLock<ChatGptModelCatalog>>,
+    fallback_catalog: Arc<AtomicBool>,
     cached_rate_limits: Arc<Mutex<CachedRateLimits>>,
     context_usage: Arc<StdMutex<HashMap<ContextUsageKey, ContextUsageBaseline>>>,
     payload_limits: crate::http::ResponsePayloadLimits,
@@ -920,6 +883,7 @@ impl ChatGptProvider {
             ))),
             auth,
             remote_models: Arc::new(RwLock::new(ChatGptModelCatalog::default())),
+            fallback_catalog: Arc::new(AtomicBool::new(false)),
             cached_rate_limits: Arc::new(Mutex::new(CachedRateLimits {
                 snapshots: Vec::new(),
                 fetched_at: None,
@@ -947,29 +911,21 @@ impl ChatGptProvider {
         Arc::clone(&self.runtime_ids)
     }
 
+    #[cfg(test)]
     pub(super) fn responses_lite_decision(&self, model: &str) -> ResponsesLiteDecision {
-        configured_responses_lite_decision(&self.chatgpt_config, model)
-            .unwrap_or_else(|| self.catalog_responses_lite_decision(model))
+        self.effective_policy(model).lane
     }
 
-    fn catalog_responses_lite_decision(&self, model: &str) -> ResponsesLiteDecision {
-        let normalized_model = normalize_chatgpt_model_id(model);
-        if let Some(model) = self.remote_model(normalized_model) {
-            return if model.responses_lite {
-                ResponsesLiteDecision::enabled(ResponsesLiteDecisionSource::ModelCapability)
-            } else {
-                ResponsesLiteDecision::disabled(ResponsesLiteDecisionSource::UnknownModel)
-            };
-        }
-
-        if chatgpt_model_supports_responses_lite(normalized_model) {
-            ResponsesLiteDecision::enabled(ResponsesLiteDecisionSource::ModelCapability)
-        } else {
-            ResponsesLiteDecision::disabled(ResponsesLiteDecisionSource::UnknownModel)
-        }
-    }
-
+    #[cfg(test)]
     fn codex_service_tier(&self, model: &str) -> Option<&str> {
+        self.service_tier_for(
+            model,
+            self.remote_model(normalize_chatgpt_model_id(model))
+                .as_ref(),
+        )
+    }
+
+    fn service_tier_for(&self, model: &str, remote: Option<&ChatGptCatalogModel>) -> Option<&str> {
         let requested = effective_codex_service_tier(
             self.runtime.openai.service_tier.as_deref(),
             self.chatgpt_config.fast_mode,
@@ -980,9 +936,8 @@ impl ChatGptProvider {
             return Some(requested);
         }
         let model = normalize_chatgpt_model_id(model);
-        let remote_support = self
-            .remote_model(model)
-            .and_then(|model| model.service_tiers)
+        let remote_support = remote
+            .and_then(|m| m.service_tiers.as_ref())
             .map(|tiers| tiers.iter().any(|tier| tier == requested));
         let supported = remote_support.or_else(|| {
             CHATGPT_MODEL_SPECS
@@ -1002,25 +957,66 @@ impl ChatGptProvider {
         }
     }
 
+    /// One catalog snapshot supplies both serialization and advertised capabilities.
+    fn effective_policy(&self, model: &str) -> ResponsesPolicy {
+        let model = normalize_chatgpt_model_id(model);
+        let remote = self.remote_model(model);
+        let lane =
+            configured_responses_lite_decision(&self.chatgpt_config, model).unwrap_or_else(|| {
+                if remote
+                    .as_ref()
+                    .map(|m| m.responses_lite)
+                    .unwrap_or_else(|| chatgpt_model_supports_responses_lite(model))
+                {
+                    ResponsesLiteDecision::enabled(ResponsesLiteDecisionSource::ModelCapability)
+                } else {
+                    ResponsesLiteDecision::disabled(ResponsesLiteDecisionSource::UnknownModel)
+                }
+            });
+        let parallel = !lane.is_enabled()
+            && remote
+                .as_ref()
+                .is_none_or(|m| m.supports_parallel_tool_calls);
+        let service_tier = self
+            .service_tier_for(model, remote.as_ref())
+            .map(str::to_owned);
+        let reasoning_summary = remote
+            .as_ref()
+            .is_none_or(|m| m.supports_reasoning_summary_parameter);
+        let verbosity = remote.as_ref().and_then(|m| m.verbosity);
+        let ultra = remote
+            .as_ref()
+            .and_then(|m| m.ultra.clone())
+            .or_else(|| builtin_chatgpt_model_spec(model).map(|s| s.ultra.to_owned()));
+        let mut info = remote
+            .map(|m| m.info)
+            .or_else(|| chatgpt_model_info(model, &self.chatgpt_config));
+        if let Some(info) = &mut info {
+            let parameters = &mut info.capabilities.supported_parameters;
+            if !parallel {
+                parameters.retain(|p| p != "parallel_tool_calls");
+            }
+            parameters.extend(["response_format".into(), "output_config".into()]);
+        }
+        ResponsesPolicy {
+            lane,
+            service_tier,
+            reasoning_summary,
+            parallel,
+            ultra,
+            verbosity,
+            model: info,
+        }
+    }
+
+    #[cfg(test)]
     fn model_info(&self, model: &str) -> Option<ModelInfo> {
-        let model = normalize_chatgpt_model_id(model);
-        self.remote_model(model)
-            .map(|model| model.info)
-            .or_else(|| chatgpt_model_info(model, &self.chatgpt_config))
+        self.effective_policy(model).model
     }
 
-    fn supports_reasoning_summary_parameter(&self, model: &str) -> bool {
-        let model = normalize_chatgpt_model_id(model);
-        self.remote_model(model)
-            .map(|model| model.supports_reasoning_summary_parameter)
-            .unwrap_or(true)
-    }
-
+    #[cfg(test)]
     fn supports_parallel_tool_calls(&self, model: &str) -> bool {
-        let model = normalize_chatgpt_model_id(model);
-        self.remote_model(model)
-            .map(|model| model.supports_parallel_tool_calls)
-            .unwrap_or(true)
+        self.effective_policy(model).parallel
     }
 
     fn model_catalog_safe_input_limit(
@@ -1411,7 +1407,9 @@ impl ChatGptProvider {
             .unwrap_or_else(|| self.translated_responses_headers());
         request_builder = request_builder.headers(headers);
 
-        if let Some(routing_hint) = responses::codex_routing_hint(body) {
+        if !forwarded_headers.is_some_and(|h| h.contains_key("x-codex-routing-hint"))
+            && let Some(routing_hint) = responses::codex_routing_hint(body)
+        {
             let routing_hint = HeaderValue::from_str(&routing_hint).map_err(|error| {
                 ProviderError::InvalidRequest(format!(
                     "invalid ChatGPT x-codex-routing-hint header value: {error}"
@@ -1419,7 +1417,10 @@ impl ChatGptProvider {
             })?;
             request_builder = request_builder.header("x-codex-routing-hint", routing_hint);
         }
-        if let Some(turn_metadata) = responses::codex_turn_metadata(body) {
+        if !forwarded_headers.is_some_and(|h| h.contains_key("x-codex-turn-metadata"))
+            && let Some(turn_metadata) =
+                responses::codex_turn_metadata(body).filter(|v| v.len() <= 4096)
+        {
             let turn_metadata = HeaderValue::from_str(turn_metadata).map_err(|error| {
                 ProviderError::InvalidRequest(format!(
                     "invalid ChatGPT x-codex-turn-metadata header value: {error}"
@@ -1491,20 +1492,18 @@ impl ChatGptProvider {
     }
 
     #[cfg(test)]
-    async fn send_responses_request_with_prompt_too_long_retry(
+    async fn send_test_responses_http(
         &self,
         body: &mut Value,
         token: &ChatGptToken,
         context: ChatGptSseRequestContext,
         observer: Option<&ProviderRequestObserver>,
     ) -> Result<Response, ProviderError> {
-        self.send_responses_request_with_prompt_too_long_retry_and_headers(
-            body, token, context, observer, None, None,
-        )
-        .await
+        self.send_responses_http(body, token, context, observer, None, None)
+            .await
     }
 
-    async fn send_responses_request_with_prompt_too_long_retry_and_headers(
+    async fn send_responses_http(
         &self,
         body: &mut Value,
         token: &ChatGptToken,
@@ -1513,7 +1512,6 @@ impl ChatGptProvider {
         forwarded_headers: Option<&HeaderMap>,
         retry_budget: Option<&mut UpstreamRetryBudget>,
     ) -> Result<Response, ProviderError> {
-        validate_chatgpt_tool_schema_budget(body)?;
         let body_bytes = json_len(body);
         notify_request_metadata_observer(
             observer,
@@ -1580,7 +1578,7 @@ impl ChatGptProvider {
             if compressed
                 && status == StatusCode::BAD_REQUEST
                 && is_chatgpt_compression_rejection(&error_body)
-                && retry_budget.has_request_attempts_remaining()
+                && retry_budget.recover(Recovery::UnsupportedCompression, None)
             {
                 warn!(
                     request_id = context.request_id,
@@ -1624,7 +1622,20 @@ impl ChatGptProvider {
                     .await
                 {
                     Ok(stream) => Ok(stream),
-                    Err(error) if error.fallback_allowed => {
+                    Err(error)
+                        if error.fallback_allowed
+                            && (matches!(
+                                error.phase,
+                                transport::ChatGptWebSocketPhase::Connect
+                                    | transport::ChatGptWebSocketPhase::ProxyConnect
+                            ) || error.message_too_large()
+                                || transport::provider_error_is_previous_response_not_found(
+                                    &error.error,
+                                ))
+                            && prepared
+                                .attempts
+                                .recover(Recovery::TransportRejected, Some(&error.error)) =>
+                    {
                         self.websocket_stats
                             .fallbacks
                             .fetch_add(1, Ordering::Relaxed);
@@ -1722,17 +1733,26 @@ impl ChatGptProvider {
                         && error.fallback_allowed
                         && transport::provider_error_is_previous_response_not_found(
                             &error.error,
-                        ) =>
+                        )
+                        && prepared
+                            .attempts
+                            .recover(Recovery::UnknownParent, Some(&error.error)) =>
                 {
                     stale_continuation_retried = true;
                 }
-                Err(error) if !authentication_retried && error.error.is_authentication() => {
+                Err(error)
+                    if !authentication_retried
+                        && error.error.is_authentication()
+                        && prepared
+                            .attempts
+                            .recover(Recovery::Authentication, Some(&error.error)) =>
+                {
                     authentication_retried = true;
-                    token = match self.auth.force_refresh_token().await {
+                    token = match self.auth.refresh_rejected(&token).await {
                         Ok(token) => token,
                         Err(error) => {
                             if error.is_authentication() {
-                                self.auth.clear_token().await;
+                                self.auth.clear_rejected(&token).await;
                             }
                             return Err(transport::ChatGptWebSocketStartError {
                                 error,
@@ -1743,8 +1763,8 @@ impl ChatGptProvider {
                     };
                 }
                 Err(mut error) => {
-                    if error.error.is_authentication() {
-                        self.auth.clear_token().await;
+                    if authentication_retried && error.error.is_authentication() {
+                        self.auth.clear_rejected(&token).await;
                     }
                     if stale_continuation_retried
                         && transport::provider_error_is_previous_response_not_found(&error.error)
@@ -1767,6 +1787,7 @@ impl ChatGptProvider {
         transport::ChatGptWebSocketStartError,
     > {
         let ChatGptPreparedRequest {
+            attempts,
             body,
             responses_correlation,
             marker_mode,
@@ -1804,6 +1825,7 @@ impl ChatGptProvider {
             body,
             token,
             transport::ChatGptWebSocketRequestContext {
+                attempts,
                 session: Arc::clone(session),
                 marker_mode,
                 stable_client_conversation_id: stable_client_conversation_id.as_deref(),
@@ -2338,77 +2360,33 @@ fn effective_codex_service_tier(
     runtime_service_tier.or(fast_mode.then_some(CODEX_FAST_SERVICE_TIER))
 }
 
-#[async_trait]
-impl Provider for ChatGptProvider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn model_cache_identity(&self) -> Option<String> {
-        self.auth
-            .model_cache_identity()
-            .map(|identity| model_identity::with_routing_headers(&identity, &self.runtime))
-    }
-
-    async fn chat(
-        &self,
-        request: MessagesRequest,
-    ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        self.chat_with_observer(request, None).await
-    }
-
-    async fn chat_with_observer(
+impl ChatGptProvider {
+    async fn send_messages(
         &self,
         mut request: MessagesRequest,
         observer: Option<ProviderRequestObserver>,
+        policy: &ResponsesPolicy,
+        token: ChatGptToken,
+        attempts: UpstreamRetryBudget,
     ) -> Result<BoxStream<'static, Result<ProviderEvent, ProviderError>>, ProviderError> {
-        let token = self.auth.get_existing_token().await?;
         let virtual_context_requested = request
             .extra
             .remove(VIRTUAL_CONTEXT_1M_EXTRA_KEY)
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        let mut request = apply_openai_intent(request);
-        let requested_ultra = normalize_chatgpt_reasoning(&mut request);
-        let model_info = self.model_info(&request.model);
+        let model_info = policy.model.clone();
         let model_context = model_info
             .as_ref()
             .filter(|model| supports_chatgpt_reasoning_aliases(&model.model_id));
-        let ultra_supported = model_info.as_ref().is_some_and(|model| {
-            model
-                .capabilities
-                .limits
-                .reasoning_effort_levels
-                .iter()
-                .any(|effort| effort == "ultra")
-        });
-        let proactive_multi_agent =
-            if requested_ultra && ultra_supported && request_has_delegation_tool(&request) {
-                Some(PROACTIVE_MULTI_AGENT_INSTRUCTIONS)
-            } else {
-                if requested_ultra && !ultra_supported {
-                    warn!(
-                        model = %request.model,
-                        "ChatGPT ultra effort is unavailable for this model"
-                    );
-                } else if requested_ultra {
-                    warn!(
-                        model = %request.model,
-                        "ChatGPT ultra effort requested without a delegation tool"
-                    );
-                }
-                None
-            };
         let (request, synthetic_stable_client_conversation_id) =
             ensure_chatgpt_stable_client_conversation_id(request);
         let marker_mode = marker_mode_from_request(&request);
         let prompt_cache_key_source = responses::prompt_cache_key_source(&request);
         let stable_client_conversation_id =
             responses::stable_client_conversation_id_for_continuation(&request);
-        let responses_lite = self.responses_lite_decision(&request.model);
-        let supports_reasoning_summary_parameter =
-            self.supports_reasoning_summary_parameter(&request.model);
-        let supports_parallel_tool_calls = self.supports_parallel_tool_calls(&request.model);
+        let responses_lite = policy.lane;
+        let supports_reasoning_summary_parameter = policy.reasoning_summary;
+        let supports_parallel_tool_calls = policy.parallel;
         let runtime_ids = self.runtime_ids_snapshot();
         let turn_id = chatgpt_runtime_id();
         let body = responses::build_body_with_context(
@@ -2420,16 +2398,15 @@ impl Provider for ChatGptProvider {
                 thread_id: Some(&runtime_ids.thread_id),
                 turn_id: Some(&turn_id),
                 window_id: Some(&runtime_ids.window_id),
-                service_tier: self.codex_service_tier(&request.model),
+                service_tier: policy.service_tier.as_deref(),
                 responses_lite: responses_lite.is_enabled(),
                 model: model_context,
-                additional_instructions: proactive_multi_agent,
+
                 supports_reasoning_summary_parameter,
                 supports_parallel_tool_calls,
             },
         )?;
         let request_id = next_chatgpt_request_id();
-        validate_chatgpt_tool_schema_budget(&body)?;
         let output_token_budget = chatgpt_output_token_budget(&request, &body);
         info!(
             request_id,
@@ -2550,6 +2527,7 @@ impl Provider for ChatGptProvider {
         let stream = self
             .chat_prepared_with_token(
                 ChatGptPreparedRequest {
+                    attempts,
                     body,
                     responses_correlation: crate::responses::ResponsesCorrelation::from_request(
                         &request,
@@ -2558,7 +2536,10 @@ impl Provider for ChatGptProvider {
                     compact_request,
                     request_id,
                     output_token_budget,
-                    stable_client_conversation_id,
+                    stable_client_conversation_id: stable_client_conversation_id.filter(|_| {
+                        self.chatgpt_config.trusted_session_continuation
+                            && !synthetic_stable_client_conversation_id
+                    }),
                     responses_lite,
                     observer,
                     model_context_window,
@@ -2572,22 +2553,27 @@ impl Provider for ChatGptProvider {
         Ok(stream)
     }
 
-    async fn responses(
+    async fn send_native(
         &self,
-        request: NativeResponsesRequest,
+        mut body: Value,
+        mut forwarded_headers: HeaderMap,
         observer: Option<ProviderRequestObserver>,
-    ) -> Result<NativeResponsesResponse, ProviderError> {
-        let NativeResponsesRequest {
-            mut body,
-            headers: forwarded_headers,
-        } = request;
+        policy: &ResponsesPolicy,
+        mut token: ChatGptToken,
+        attempts: UpstreamRetryBudget,
+    ) -> Result<UpstreamResponse, ProviderError> {
+        forwarded_headers.remove(X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER);
+        body["stream"] = json!(true);
+        if !policy.parallel {
+            body["parallel_tool_calls"] = json!(false);
+        }
         let model = body
             .get("model")
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::InvalidRequest("model is required".to_string()))?
             .to_string();
         if body.get("service_tier").is_none()
-            && let Some(service_tier) = self.codex_service_tier(&model)
+            && let Some(service_tier) = policy.service_tier.as_deref()
             && let Some(object) = body.as_object_mut()
         {
             object.insert(
@@ -2595,14 +2581,17 @@ impl Provider for ChatGptProvider {
                 Value::String(service_tier.to_string()),
             );
         }
-        let responses_lite = self.responses_lite_decision(&model);
+        let responses_lite = policy.lane;
         let output_token_budget =
             normalize_chatgpt_native_responses_body(&mut body, responses_lite.is_enabled());
-        normalize_chatgpt_native_reasoning(&mut body, &model);
+        responses::finalize_responses(
+            body.as_object_mut()
+                .ok_or_else(|| ProviderError::InvalidRequest("expected Responses object".into()))?,
+            responses_lite.is_enabled(),
+        )?;
         let compact_kind = classify_compact_request_body(&body);
         let compact_request = compact_kind != CompactRequestKind::None;
         let request_id = next_chatgpt_request_id();
-        validate_chatgpt_tool_schema_budget(&body)?;
         log_request_observability("chatgpt", "/responses", &body, Some(request_id));
         log_compact_request_observability("chatgpt", "/responses", &body, compact_request);
 
@@ -2612,8 +2601,9 @@ impl Provider for ChatGptProvider {
             budget: output_token_budget,
             responses_lite,
         };
-        let model_context_window = self
-            .model_info(&model)
+        let model_context_window = policy
+            .model
+            .clone()
             .and_then(|info| info.capabilities.limits.context_window);
         let context_usage = |body: &Value, token: &ChatGptToken| {
             if model_context_window.is_none() {
@@ -2627,33 +2617,33 @@ impl Provider for ChatGptProvider {
                 true,
             )
         };
-        let mut token = self.auth.get_existing_token().await?;
         let (mut estimated_tokens, mut pending_usage) = context_usage(&body, &token);
+        let mut budget = attempts;
         let mut response = self
-            .send_responses_request_with_prompt_too_long_retry_and_headers(
+            .send_responses_http(
                 &mut body,
                 &token,
                 context,
                 observer.as_ref(),
                 Some(&forwarded_headers),
-                None,
+                Some(&mut budget),
             )
             .await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            token = self.auth.force_refresh_token().await?;
+        if response.status() == StatusCode::UNAUTHORIZED && budget.reserve_refresh() {
+            token = self.auth.refresh_rejected(&token).await?;
             (estimated_tokens, pending_usage) = context_usage(&body, &token);
             response = self
-                .send_responses_request_with_prompt_too_long_retry_and_headers(
+                .send_responses_http(
                     &mut body,
                     &token,
                     context,
                     observer.as_ref(),
                     Some(&forwarded_headers),
-                    None,
+                    Some(&mut budget),
                 )
                 .await?;
             if response.status() == StatusCode::UNAUTHORIZED {
-                self.auth.clear_token().await;
+                self.auth.clear_rejected(&token).await;
             }
         }
         if !response.status().is_success() {
@@ -2704,22 +2694,200 @@ impl Provider for ChatGptProvider {
                 }
             },
         );
-        Ok(NativeResponsesResponse { headers, stream })
+        Ok(UpstreamResponse { headers, stream })
     }
 
+    async fn send_chat(
+        &self,
+        mut body: Value,
+        observer: Option<ProviderRequestObserver>,
+        policy: &ResponsesPolicy,
+        token: ChatGptToken,
+        attempts: UpstreamRetryBudget,
+    ) -> Result<UpstreamResponse, ProviderError> {
+        let lane = policy.lane;
+        let model_info = policy.model.clone();
+        let model_context_window = model_info
+            .as_ref()
+            .and_then(|v| v.capabilities.limits.context_window);
+        let budget = normalize_chatgpt_native_responses_body(&mut body, lane.is_enabled());
+        let session = body
+            .get("metadata")
+            .and_then(|m| {
+                ["conversation_id", "session_id", "thread_id"]
+                    .into_iter()
+                    .find_map(|k| m[k].as_str())
+            })
+            .map(str::to_owned);
+        let obj = body
+            .as_object_mut()
+            .expect("Chat translation produces an object");
+        obj.remove("metadata");
+        if let Some(items) = obj.get_mut("input").and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter(|v| v["role"] == "system") {
+                item["role"] = json!("developer");
+            }
+        }
+        let ids = self.runtime_ids_snapshot();
+        obj.insert("client_metadata".into(),json!({
+            "originator":self.request_headers.originator.to_str().unwrap_or(DEFAULT_CHATGPT_ORIGINATOR),
+            "session_id":ids.session_id,"thread_id":ids.thread_id,"x-codex-window-id":ids.window_id,
+            "turn_id":chatgpt_runtime_id(),"x-codex-installation-id":self.installation_id
+        }));
+        obj.insert("stream".into(), json!(true));
+        obj.entry("instructions")
+            .or_insert_with(|| json!(DEFAULT_CHATGPT_INSTRUCTIONS));
+        obj.entry("include")
+            .or_insert_with(|| json!(["reasoning.encrypted_content"]));
+        if let Some(tier) = policy.service_tier.as_deref() {
+            obj.entry("service_tier").or_insert_with(|| json!(tier));
+        }
+        if let Some(session) = &session {
+            obj.entry("prompt_cache_key")
+                .or_insert_with(|| json!(session));
+        }
+        if !policy.parallel {
+            obj.insert("parallel_tool_calls".into(), json!(false));
+        }
+        responses::finalize_responses(obj, lane.is_enabled())?;
+        let compact_request = classify_compact_request_body(&body) != CompactRequestKind::None;
+        let stream = self
+            .chat_prepared_with_token(
+                ChatGptPreparedRequest {
+                    attempts,
+                    body,
+                    responses_correlation: Default::default(),
+                    marker_mode: Default::default(),
+                    compact_request,
+                    request_id: next_chatgpt_request_id(),
+                    output_token_budget: budget,
+                    stable_client_conversation_id: session
+                        .filter(|_| self.chatgpt_config.trusted_session_continuation),
+                    responses_lite: lane,
+                    observer,
+                    model_context_window,
+                    pending_context_usage: None,
+                },
+                token,
+            )
+            .await?;
+        Ok(stream.into())
+    }
+}
+#[async_trait]
+impl Provider for ChatGptProvider {
+    async fn credential_revision(&self) -> Result<Option<u64>, ProviderError> {
+        Ok(Some(self.auth.sync_revision().await))
+    }
+    fn request_policy(&self) -> crate::http::UpstreamRequestPolicy {
+        self.request_policy
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn model_cache_identity(&self) -> Option<String> {
+        self.auth
+            .model_cache_identity()
+            .map(|identity| model_identity::with_routing_headers(&identity, &self.runtime))
+    }
+
+    fn plan_options(
+        &self,
+        payload: &mut Inbound,
+        _upstream: aisub2api_protocol::Protocol,
+        model: Option<&ModelInfo>,
+    ) -> Result<(), ProviderError> {
+        match payload {
+            Inbound::Messages(request, _) => {
+                normalize_chatgpt_reasoning(request);
+                crate::openai_compat::plan_messages_effort(request, model, true);
+            }
+            Inbound::Responses(body) => {
+                let name = body["model"].as_str().unwrap_or_default().to_owned();
+                normalize_chatgpt_native_reasoning(body, &name);
+            }
+            Inbound::Chat(_) => {
+                return Err(ProviderError::InvalidRequest(
+                    "untranslated Chat request".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn responses_policy(&self, model: &str) -> Option<ResponsesPolicy> {
+        Some(self.effective_policy(model))
+    }
+    async fn endpoints(&self, _: &str) -> Endpoints {
+        Endpoints::responses()
+    }
+    async fn send(
+        &self,
+        plan: ExecutionPlan,
+        observer: Option<ProviderRequestObserver>,
+    ) -> Result<UpstreamResponse, ProviderError> {
+        let token = self
+            .auth
+            .token_for_revision(plan.credential_revision)
+            .await?;
+        if plan.owner.as_deref()
+            != Some(&model_identity::with_routing_headers(
+                &token.model_cache_identity(),
+                &self.runtime,
+            ))
+        {
+            return Err(ProviderError::ServiceUnavailable(
+                "ChatGPT owner changed while preparing request".into(),
+            ));
+        }
+        let policy = plan
+            .responses_policy
+            .ok_or_else(|| ProviderError::InvalidRequest("missing Responses policy".into()))?;
+        match plan.payload {
+            Inbound::Messages(request, _) => self
+                .send_messages(*request, observer, &policy, token, plan.budget)
+                .await
+                .map(Into::into),
+            Inbound::Responses(body) if plan.client == Protocol::Chat => {
+                self.send_chat(body, observer, &policy, token, plan.budget)
+                    .await
+            }
+            Inbound::Responses(body) => {
+                self.send_native(body, plan.headers, observer, &policy, token, plan.budget)
+                    .await
+            }
+            Inbound::Chat(_) => Err(ProviderError::InvalidRequest(
+                "ChatGPT requires Responses".into(),
+            )),
+        }
+    }
+    fn catalog_is_fallback(&self) -> bool {
+        self.fallback_catalog.load(Ordering::Acquire)
+    }
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        match self.fetch_remote_models().await {
-            Ok(models) => Ok(models),
+        let mut models = match self.fetch_remote_models().await {
+            Ok(models) => {
+                self.fallback_catalog.store(false, Ordering::Release);
+                models
+            }
             Err(error) => {
+                self.fallback_catalog.store(true, Ordering::Release);
                 warn!(
                     provider = %self.id,
                     endpoint = %self.models_endpoint,
                     %error,
                     "ChatGPT online model catalog unavailable; using built-in fallback"
                 );
-                Ok(chatgpt_models(&self.chatgpt_config))
+                chatgpt_models(&self.chatgpt_config)
+            }
+        };
+        for model in &mut models {
+            if let Some(actual) = self.effective_policy(&model.model_id).model {
+                model.capabilities = actual.capabilities;
             }
         }
+        Ok(models)
     }
 
     async fn rate_limit_snapshots(&self) -> Result<Vec<RateLimitSnapshot>, ProviderError> {
@@ -2919,33 +3087,21 @@ fn chatgpt_sse_delta_len(event: &Value) -> usize {
 }
 
 fn downstream_thinking_delta_len(event: &ProviderEvent) -> Option<usize> {
-    event.normalized_events().iter().find_map(|event| {
-        (event.event == "content_block_delta"
-            && event.data["delta"]["type"].as_str() == Some("thinking_delta"))
-        .then(|| event.data["delta"]["thinking"].as_str().map_or(0, str::len))
-    })
+    let e = event.event();
+    matches!(
+        e.event.as_str(),
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta"
+    )
+    .then(|| e.data["delta"].as_str().map_or(0, str::len))
 }
-
 fn sse_event_finishes_message(event: &ProviderEvent) -> bool {
-    event.normalized_events().iter().any(|event| {
-        event.event == "message_stop" || event.data["type"].as_str() == Some("message_stop")
-    })
+    matches!(
+        event.event().event.as_str(),
+        "response.completed" | "response.incomplete" | "response.failed" | "error"
+    )
 }
-
 fn provider_event_type(event: &ProviderEvent) -> &str {
-    if let Some(crate::provider::NativeProviderEvent::OpenAiResponses(event)) = event.native_event()
-    {
-        return event
-            .data
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-    }
-    event
-        .normalized_events()
-        .last()
-        .map(|event| event.event.as_str())
-        .unwrap_or("unknown")
+    &event.event().event
 }
 
 fn chatgpt_request_headers(
@@ -3044,18 +3200,8 @@ fn build_http_client(
     settings: &Settings,
     routing_cookies: Arc<routing_cookie::RoutingCookieJar>,
 ) -> Result<Client, ProviderError> {
-    let mut builder = Client::builder()
+    let mut builder = crate::http::upstream_client()
         .cookie_provider(routing_cookies)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            // reqwest keeps custom headers on cross-origin redirects.
-            if attempt.previous().first().is_some_and(|url| {
-                trusted_chatgpt_origin(url) && url.path().ends_with("/responses")
-            }) && !trusted_chatgpt_origin(attempt.url())
-            {
-                return attempt.stop();
-            }
-            reqwest::redirect::Policy::default().redirect(attempt)
-        }))
         .connect_timeout(Duration::from_secs(settings.http.connect_timeout))
         .read_timeout(Duration::from_secs(settings.http.read_timeout));
 
@@ -3837,27 +3983,6 @@ fn native_context_conversation_id<'a>(body: &'a Value, headers: &'a HeaderMap) -
         })
 }
 
-fn validate_chatgpt_tool_schema_budget(body: &Value) -> Result<(), ProviderError> {
-    let (tools_count, tools_schema_bytes) = chatgpt_tool_schema_stats(body);
-    if tools_schema_bytes <= CHATGPT_TOOL_SCHEMA_BUDGET_BYTES {
-        return Ok(());
-    }
-
-    Err(ProviderError::InvalidRequest(format!(
-        "ChatGPT upstream tool schema payload is too large ({tools_schema_bytes} bytes across {tools_count} tools; limit {CHATGPT_TOOL_SCHEMA_BUDGET_BYTES} bytes). Enable Claude Code ToolSearch or reduce MCP tools before retrying."
-    )))
-}
-
-fn chatgpt_tool_schema_stats(body: &Value) -> (usize, usize) {
-    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
-        return (0, 0);
-    };
-    (
-        tools.len(),
-        serde_json::to_vec(tools).map_or(0, |bytes| bytes.len()),
-    )
-}
-
 fn json_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
 }
@@ -4020,6 +4145,7 @@ fn warn_for_observed_context_usage(
 
 #[derive(Debug, Clone, Copy)]
 struct ChatGptModelSpec {
+    ultra: &'static str,
     model_id: &'static str,
     context_window: u32,
     image_input: bool,
@@ -4031,6 +4157,7 @@ struct ChatGptModelSpec {
 const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     ChatGptModelSpec {
         model_id: "gpt-5.6-sol",
+        ultra: "max",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4039,6 +4166,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-5.6-terra",
+        ultra: "max",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4047,6 +4175,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-5.6-luna",
+        ultra: "max",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4055,6 +4184,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6-astra",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4063,6 +4193,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6-sol",
+        ultra: "max",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4071,6 +4202,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6-luna",
+        ultra: "max",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4079,6 +4211,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.1-sol",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4087,6 +4220,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.1-terra",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4095,6 +4229,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.2-sol",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4103,6 +4238,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.2-astra",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4111,6 +4247,7 @@ const CHATGPT_MODEL_SPECS: &[ChatGptModelSpec] = &[
     },
     ChatGptModelSpec {
         model_id: "gpt-6.3-astra",
+        ultra: "xhigh",
         context_window: CHATGPT_DEFAULT_CONTEXT_WINDOW,
         image_input: true,
         responses_lite: true,
@@ -4207,7 +4344,7 @@ fn chatgpt_catalog_model_from_remote(
         .effective_context_window_percent
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| (1..=100).contains(value));
-    let service_tiers = model.service_tiers.map(|tiers| {
+    let service_tiers: Option<Vec<String>> = model.service_tiers.map(|tiers| {
         tiers
             .into_iter()
             .map(|tier| tier.id.trim().to_string())
@@ -4215,13 +4352,35 @@ fn chatgpt_catalog_model_from_remote(
             .collect()
     });
 
+    let ultra = model
+        .multi_agent_reasoning_effort
+        .filter(|v| v != "ultra" && reasoning_efforts.contains(v))
+        .or_else(|| reasoning_efforts.iter().find(|v| *v == "max").cloned())
+        .or_else(|| {
+            reasoning_efforts
+                .iter()
+                .rev()
+                .find(|v| !matches!(v.as_str(), "ultra" | "persistent"))
+                .cloned()
+        });
+    let mut info =
+        chatgpt_model_info_from_parts(&model.slug, context_window, image_input, reasoning_efforts);
+    if model.support_verbosity == Some(false) {
+        info.capabilities
+            .supported_parameters
+            .retain(|p| p != "verbosity");
+    }
+    if model.input_modalities.iter().any(|v| v == "audio") {
+        info.capabilities.modalities.input.audio = CapabilityState::Supported;
+    }
+    if let Some(tiers) = &service_tiers {
+        info.capabilities.quality.fast_mode =
+            CapabilityState::from_bool(Some(tiers.iter().any(|t| t == "priority")));
+    }
     ChatGptCatalogModel {
-        info: chatgpt_model_info_from_parts(
-            &model.slug,
-            context_window,
-            image_input,
-            reasoning_efforts,
-        ),
+        info,
+        ultra,
+        verbosity: model.support_verbosity,
         responses_lite,
         supports_reasoning_summary_parameter,
         supports_parallel_tool_calls,
@@ -4341,10 +4500,7 @@ fn supports_chatgpt_reasoning_aliases(model: &str) -> bool {
 }
 
 fn normalize_chatgpt_reasoning_alias(effort: &mut Value, model: &str) -> bool {
-    let ultra_effort = match model {
-        "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra" => "xhigh",
-        _ => "max",
-    };
+    let ultra_effort = builtin_chatgpt_model_spec(model).map_or("max", |spec| spec.ultra);
     match effort.as_str() {
         Some("none" | "minimal") => *effort = Value::String("low".into()),
         Some("ultra") => {
@@ -4435,17 +4591,6 @@ fn normalize_chatgpt_native_responses_body(
         };
     };
 
-    if let Some(input) = object
-        .get("input")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    {
-        object.insert(
-            "input".to_string(),
-            serde_json::json!([{"role": "user", "content": input}]),
-        );
-    }
-
     // The ChatGPT Codex backend rejects this public Responses API parameter.
     // Retain it as an observed request budget, but do not send an ineffective
     // field upstream. The limitation is advertised in /v1/models.
@@ -4455,8 +4600,6 @@ fn normalize_chatgpt_native_responses_body(
     // The Codex backend rejects these fields in both Full and Lite requests.
     object.remove("temperature");
     object.remove("top_p");
-
-    normalize_chatgpt_native_tool_strict_defaults(object);
 
     if responses_lite {
         object.insert("parallel_tool_calls".to_string(), Value::Bool(false));
@@ -4557,20 +4700,6 @@ fn schema_has_optional_properties(schema: &Value) -> bool {
         }
     }
     false
-}
-
-fn request_has_delegation_tool(request: &MessagesRequest) -> bool {
-    request.tools.as_ref().is_some_and(|tools| {
-        tools.iter().any(|tool| {
-            let name = tool.name.to_ascii_lowercase();
-            matches!(
-                name.as_str(),
-                "agent" | "delegate" | "spawn_agent" | "spawn_agents" | "subagent" | "task"
-            ) || name.contains("spawn_agent")
-                || name.contains("subagent")
-                || name.contains("delegate")
-        })
-    })
 }
 
 fn chatgpt_model_supports_responses_lite(model_id: &str) -> bool {
@@ -4702,7 +4831,7 @@ fn chatgpt_model_info_from_parts(
                     "temperature".to_string(),
                     "top_p".to_string(),
                 ],
-                ..ResponsesCapabilities::streaming_stateless(CapabilityState::Supported)
+                ..ResponsesCapabilities::stateless(CapabilityState::Supported)
             }),
             supported_parameters: vec![
                 "system".to_string(),
@@ -4732,8 +4861,6 @@ mod tests {
     use super::*;
     use futures::SinkExt;
     use serde_json::json;
-    use std::env;
-    use std::ffi::OsString;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -4743,39 +4870,6 @@ mod tests {
     use tokio_tungstenite::tungstenite::handshake::server::{
         Request as WsServerRequest, Response as WsServerResponse,
     };
-
-    static CHATGPT_WEBSOCKET_PROXY_ENV_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
-
-    #[derive(Debug)]
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = env::var_os(key);
-            unsafe { env::set_var(key, value) };
-            Self { key, original }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let original = env::var_os(key);
-            unsafe { env::remove_var(key) };
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original {
-                unsafe { env::set_var(self.key, value) };
-            } else {
-                unsafe { env::remove_var(self.key) };
-            }
-        }
-    }
 
     #[test]
     fn codex_fast_mode_uses_priority_service_tier() {
@@ -4808,6 +4902,8 @@ mod tests {
             .insert(
                 "remote-no-priority".to_string(),
                 ChatGptCatalogModel {
+                    ultra: None,
+                    verbosity: None,
                     info: chatgpt_model_info_from_parts(
                         "remote-no-priority",
                         Some(272_000),
@@ -5552,7 +5648,7 @@ mod tests {
                 .responses
                 .as_ref()
                 .expect("Responses capability details");
-            assert_eq!(responses.streaming, ResponsesStreamingMode::Required);
+            assert_eq!(responses.streaming, ResponsesStreamingMode::Optional);
             assert_eq!(responses.stateful, CapabilityState::Unsupported);
             assert_eq!(responses.storage, CapabilityState::Unsupported);
             assert_eq!(
@@ -5602,7 +5698,7 @@ mod tests {
         let mut body = json!({"model":"gpt-6-astra", "input":"hi", "reasoning":{"effort":"ultra"}, "parallel_tool_calls":true});
         normalize_chatgpt_native_reasoning(&mut body, "gpt-6-astra");
         normalize_chatgpt_native_responses_body(&mut body, decision.is_enabled());
-        assert_eq!(body["reasoning"], json!({"effort":"max"}));
+        assert_eq!(body["reasoning"], json!({"effort":"xhigh"}));
         assert_eq!(body["parallel_tool_calls"], true);
     }
 
@@ -5790,7 +5886,7 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_ultra_maps_to_max_and_enables_proactive_instructions_with_delegate_tool() {
+    fn chatgpt_ultra_cannot_override_delegation_instructions() {
         let mut request = MessagesRequest {
             model: "gpt-5.6-sol".to_string(),
             system: None,
@@ -5814,7 +5910,7 @@ mod tests {
         };
 
         assert!(normalize_chatgpt_reasoning(&mut request));
-        assert!(request_has_delegation_tool(&request));
+
         assert_eq!(request.extra["reasoning_effort"], "max");
 
         let model = chatgpt_model_info("gpt-5.6-sol", &ChatGptProviderConfig::default()).unwrap();
@@ -5822,13 +5918,13 @@ mod tests {
             &request,
             responses::CodexRequestContext {
                 model: Some(&model),
-                additional_instructions: Some(PROACTIVE_MULTI_AGENT_INSTRUCTIONS),
+
                 ..Default::default()
             },
         );
         assert_eq!(body["reasoning"]["effort"], "max");
         assert!(
-            body["instructions"]
+            !body["instructions"]
                 .as_str()
                 .unwrap()
                 .contains("Proactive multi-agent delegation is active")
@@ -5855,7 +5951,7 @@ mod tests {
         };
 
         assert!(normalize_chatgpt_reasoning(&mut request));
-        assert!(!request_has_delegation_tool(&request));
+
         assert_eq!(request.extra["reasoning"]["effort"], "max");
         let luna = chatgpt_model_info("gpt-5.6-luna", &ChatGptProviderConfig::default()).unwrap();
         assert!(
@@ -5931,6 +6027,7 @@ mod tests {
         });
 
         let budget = normalize_chatgpt_native_responses_body(&mut body, true);
+        responses::finalize_responses(body.as_object_mut().unwrap(), true).unwrap();
 
         assert_eq!(
             budget,
@@ -5941,7 +6038,7 @@ mod tests {
         );
         assert_eq!(
             body["input"],
-            json!([{"role": "user", "content": "Return JSON"}])
+            json!([{"type":"additional_tools","role":"developer","tools":[]},{"role": "user", "content": "Return JSON"}])
         );
         assert!(body.get("max_output_tokens").is_none());
         assert_eq!(body["parallel_tool_calls"], false);
@@ -6374,7 +6471,7 @@ mod tests {
                 service_tier: Some("flex"),
                 responses_lite: true,
                 model: None,
-                additional_instructions: None,
+
                 supports_reasoning_summary_parameter: true,
                 ..responses::CodexRequestContext::default()
             },
@@ -6704,7 +6801,7 @@ mod tests {
                 service_tier: Some("priority"),
                 responses_lite: true,
                 model: None,
-                additional_instructions: None,
+
                 supports_reasoning_summary_parameter: true,
                 ..responses::CodexRequestContext::default()
             },
@@ -6721,7 +6818,7 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_responses_body_converts_bash_to_custom_tool_by_default() {
+    fn chatgpt_responses_body_preserves_bash_function_and_choice() {
         let req = MessagesRequest {
             model: "gpt-5.3-codex".to_string(),
             system: None,
@@ -6768,12 +6865,16 @@ mod tests {
 
         let body = build_chatgpt_responses_body(&req);
 
-        assert_eq!(body["tools"][0]["type"], "custom");
-        assert_eq!(body["tools"][0]["name"], "Bash");
-        assert_eq!(body["tools"][0]["format"]["syntax"], "lark");
-        assert_eq!(body["tools"][1]["type"], "function");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(
+            body["tools"][0]["parameters"],
+            req.tools.as_ref().unwrap()[0].input_schema
+        );
         assert_eq!(body["tools"][1]["name"], "Read");
-        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"function","name":"Bash"})
+        );
     }
 
     #[test]
@@ -6826,7 +6927,7 @@ mod tests {
                 service_tier: None,
                 responses_lite: true,
                 model: None,
-                additional_instructions: None,
+
                 supports_reasoning_summary_parameter: true,
                 ..responses::CodexRequestContext::default()
             },
@@ -6863,7 +6964,7 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_responses_body_normalizes_tool_schema_for_codex() {
+    fn chatgpt_responses_body_preserves_required_parameters_in_lite() {
         let req = MessagesRequest {
             model: "gpt-5.3-codex".to_string(),
             system: None,
@@ -6883,7 +6984,7 @@ mod tests {
                 input_schema: json!({
                     "type": "object",
                     "properties": {"file_path": {"type": "string"}},
-                    "required": "file_path"
+                    "required": ["file_path"]
                 }),
                 extra: Default::default(),
             }]),
@@ -6905,7 +7006,8 @@ mod tests {
             tool["parameters"],
             json!({
                 "type": "object",
-                "properties": {"file_path": {"type": "string"}}
+                "properties": {"file_path": {"type": "string"}},
+                "required":["file_path"]
             })
         );
     }
@@ -7115,10 +7217,10 @@ mod tests {
             extra: Default::default(),
         };
 
-        let req = apply_openai_intent(req);
+        let req = crate::openai_compat::apply_openai_intent(req);
         let body = build_chatgpt_responses_lite_body(&req);
 
-        assert_eq!(body["model"], "gpt-5.4-mini");
+        assert_eq!(body["model"], "gpt-5.5");
         assert_eq!(
             body["input"][1]["content"][0]["text"],
             DEFAULT_CHATGPT_INSTRUCTIONS
@@ -7478,7 +7580,7 @@ mod tests {
         normalize_chatgpt_native_responses_body(&mut body, true);
 
         let response = provider
-            .send_responses_request_with_prompt_too_long_retry_and_headers(
+            .send_responses_http(
                 &mut body,
                 &token,
                 ChatGptSseRequestContext {
@@ -8235,7 +8337,7 @@ mod tests {
             .await
             .expect("first downstream event")
             .expect("message_start should be ok");
-        assert_eq!(first_event.normalized_events()[0].event, "message_start");
+        assert_eq!(first_event.event().event, "response.created");
         drop(second);
         tokio::time::timeout(Duration::from_secs(2), close_rx)
             .await
@@ -8323,7 +8425,7 @@ mod tests {
             .await
             .expect("first downstream event")
             .expect("message_start should be ok");
-        assert_eq!(first_event.normalized_events()[0].event, "message_start");
+        assert_eq!(first_event.event().event, "response.created");
 
         let third = provider
             .chat_prepared_with_token(
@@ -8402,25 +8504,22 @@ mod tests {
 
     #[tokio::test]
     async fn chatgpt_websocket_uses_env_https_proxy_when_provider_proxy_missing() {
-        let _env_lock = CHATGPT_WEBSOCKET_PROXY_ENV_LOCK.lock().await;
-        let _https_proxy = EnvVarGuard::remove("HTTPS_PROXY");
-        let _https_proxy_lower = EnvVarGuard::remove("https_proxy");
-        let _all_proxy = EnvVarGuard::remove("ALL_PROXY");
-        let _all_proxy_lower = EnvVarGuard::remove("all_proxy");
-        let _no_proxy = EnvVarGuard::remove("NO_PROXY");
-        let _no_proxy_lower = EnvVarGuard::remove("no_proxy");
         let (endpoint, proxy_url, connect_requests) = websocket_proxy_server(vec![vec![
             websocket_response_created("resp-ws-env-proxy"),
             websocket_response_completed("resp-ws-env-proxy"),
         ]])
         .await;
-        let _env_proxy = EnvVarGuard::set("HTTPS_PROXY", &proxy_url);
-        let _loopback_no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1,localhost");
         let mut provider = test_chatgpt_provider(endpoint).await;
         provider.transport = ChatGptTransport::Websocket;
 
-        let stream = provider
-            .chat_prepared_with_token(chatgpt_test_prepared_request(80), chatgpt_test_token())
+        let stream = transport::PROXY_FIXTURE
+            .scope(
+                proxy_url,
+                provider.chat_prepared_with_token(
+                    chatgpt_test_prepared_request(80),
+                    chatgpt_test_token(),
+                ),
+            )
             .await
             .expect("websocket stream should start through env proxy");
         let events = collect_stream_results(stream).await;
@@ -8437,13 +8536,6 @@ mod tests {
 
     #[tokio::test]
     async fn chatgpt_websocket_provider_proxy_overrides_env_proxy() {
-        let _env_lock = CHATGPT_WEBSOCKET_PROXY_ENV_LOCK.lock().await;
-        let _https_proxy = EnvVarGuard::remove("HTTPS_PROXY");
-        let _https_proxy_lower = EnvVarGuard::remove("https_proxy");
-        let _all_proxy = EnvVarGuard::remove("ALL_PROXY");
-        let _all_proxy_lower = EnvVarGuard::remove("all_proxy");
-        let _no_proxy = EnvVarGuard::remove("NO_PROXY");
-        let _no_proxy_lower = EnvVarGuard::remove("no_proxy");
         let (endpoint, provider_proxy_url, provider_connect_requests) =
             websocket_proxy_server(vec![vec![
                 websocket_response_created("resp-ws-provider-proxy"),
@@ -8452,14 +8544,18 @@ mod tests {
             .await;
         let (_unused_endpoint, env_proxy_url, env_connect_requests) =
             websocket_proxy_server(vec![]).await;
-        let _env_proxy = EnvVarGuard::set("HTTPS_PROXY", &env_proxy_url);
-        let _loopback_no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1,localhost");
         let mut provider = test_chatgpt_provider(endpoint).await;
         provider.transport = ChatGptTransport::Websocket;
         provider.proxy = Some(provider_proxy_url);
 
-        let stream = provider
-            .chat_prepared_with_token(chatgpt_test_prepared_request(81), chatgpt_test_token())
+        let stream = transport::PROXY_FIXTURE
+            .scope(
+                env_proxy_url,
+                provider.chat_prepared_with_token(
+                    chatgpt_test_prepared_request(81),
+                    chatgpt_test_token(),
+                ),
+            )
             .await
             .expect("websocket stream should start through provider proxy");
         let events = collect_stream_results(stream).await;
@@ -8471,13 +8567,6 @@ mod tests {
 
     #[tokio::test]
     async fn chatgpt_websocket_no_proxy_bypasses_env_proxy() {
-        let _env_lock = CHATGPT_WEBSOCKET_PROXY_ENV_LOCK.lock().await;
-        let _https_proxy = EnvVarGuard::remove("HTTPS_PROXY");
-        let _https_proxy_lower = EnvVarGuard::remove("https_proxy");
-        let _all_proxy = EnvVarGuard::remove("ALL_PROXY");
-        let _all_proxy_lower = EnvVarGuard::remove("all_proxy");
-        let _no_proxy = EnvVarGuard::remove("NO_PROXY");
-        let _no_proxy_lower = EnvVarGuard::remove("no_proxy");
         let (endpoint, requests, _handshakes) = websocket_events_server(vec![
             websocket_response_created("resp-ws-no-proxy"),
             websocket_response_completed("resp-ws-no-proxy"),
@@ -8485,13 +8574,17 @@ mod tests {
         .await;
         let (_unused_endpoint, env_proxy_url, env_connect_requests) =
             websocket_proxy_server(vec![]).await;
-        let _env_proxy = EnvVarGuard::set("HTTPS_PROXY", &env_proxy_url);
-        let _no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1");
         let mut provider = test_chatgpt_provider(endpoint).await;
         provider.transport = ChatGptTransport::Websocket;
 
-        let stream = provider
-            .chat_prepared_with_token(chatgpt_test_prepared_request(82), chatgpt_test_token())
+        let stream = transport::PROXY_FIXTURE
+            .scope(
+                env_proxy_url,
+                provider.chat_prepared_with_token(
+                    chatgpt_test_prepared_request(82),
+                    chatgpt_test_token(),
+                ),
+            )
             .await
             .expect("websocket stream should bypass env proxy");
         let events = collect_stream_results(stream).await;
@@ -8522,12 +8615,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chatgpt_auto_transport_bounds_startup_metadata_before_fallback() {
+    async fn chatgpt_auto_transport_bounds_startup_metadata_without_replaying() {
         for prelude in [
             vec![json!({"type":"codex.rate_limits"}); 1601],
             vec![json!({"type":"codex.response.metadata", "padding":"x".repeat(256 * 1024)})],
         ] {
-            assert_websocket_startup_falls_back(StartupFixture::Prelude(prelude), None).await;
+            assert_ambiguous_startup_is_not_replayed(StartupFixture::Prelude(prelude), None).await;
         }
     }
 
@@ -8538,11 +8631,11 @@ mod tests {
             StartupFixture::Heartbeats,
             StartupFixture::PeriodicMetadata,
         ] {
-            assert_websocket_startup_falls_back(behavior, Some(1)).await;
+            assert_ambiguous_startup_is_not_replayed(behavior, Some(1)).await;
         }
     }
 
-    async fn assert_websocket_startup_falls_back(
+    async fn assert_ambiguous_startup_is_not_replayed(
         behavior: StartupFixture,
         startup_timeout_seconds: Option<u64>,
     ) {
@@ -8569,27 +8662,19 @@ mod tests {
             {"role":"assistant","content":"hello"},
             {"role":"user","content":"next"}
         ]);
-        let stream = tokio::time::timeout(
+        let result = tokio::time::timeout(
             Duration::from_secs(2),
             provider.chat_prepared_with_token(
-                chatgpt_test_prepared_request_with_body(
-                    402,
-                    body.clone(),
-                    Some("conversation-test"),
-                ),
+                chatgpt_test_prepared_request_with_body(402, body, Some("conversation-test")),
                 chatgpt_test_token(),
             ),
         )
         .await
-        .expect("startup metadata must not deadlock before the consumer is started")
-        .expect("Auto should recover over SSE");
+        .expect("startup budget");
         assert!(
-            collect_stream_results(stream)
-                .await
-                .iter()
-                .all(Result::is_ok)
+            result.is_err(),
+            "unknown acceptance must not replay the generation"
         );
-        assert_eq!(provider.effective_transport(), ChatGptTransport::Sse);
         {
             let websocket_requests = websocket_requests.lock().unwrap();
             assert_eq!(websocket_requests.len(), 2);
@@ -8600,10 +8685,7 @@ mod tests {
             assert_eq!(websocket_requests[1]["input"].as_array().unwrap().len(), 1);
         }
         let sse_requests = sse_requests.lock().await;
-        assert_eq!(sse_requests.len(), 1);
-        let recovered = request_body_json(&sse_requests[0]);
-        assert_eq!(recovered["input"], body["input"]);
-        assert!(recovered.get("previous_response_id").is_none());
+        assert!(sse_requests.is_empty());
     }
 
     #[tokio::test]
@@ -8856,7 +8938,7 @@ mod tests {
             .await
             .expect("first downstream event")
             .expect("message_start should be ok");
-        assert_eq!(first.normalized_events()[0].event, "message_start");
+        assert_eq!(first.event().event, "response.created");
         drop(stream);
 
         tokio::time::timeout(Duration::from_secs(2), close_rx)
@@ -9061,7 +9143,7 @@ mod tests {
         });
 
         let error = provider
-            .send_responses_request_with_prompt_too_long_retry(
+            .send_test_responses_http(
                 &mut body,
                 &token,
                 ChatGptSseRequestContext {
@@ -9284,24 +9366,12 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_tool_schema_budget_rejects_oversized_tool_catalog() {
-        let body = json!({
-            "model": "gpt-5.5",
-            "input": [{"role": "user", "content": "hi"}],
-            "tools": [{
-                "type": "function",
-                "name": "huge_tool",
-                "description": "x".repeat(CHATGPT_TOOL_SCHEMA_BUDGET_BYTES + 1),
-                "parameters": {"type": "object"}
-            }]
-        });
-
-        let error = validate_chatgpt_tool_schema_budget(&body).unwrap_err();
-
-        assert!(matches!(error, ProviderError::InvalidRequest(_)));
-        assert!(error.to_string().contains("ToolSearch"));
+    fn large_valid_tool_catalog_keeps_its_full_schema() {
+        let description = "x".repeat(280_000);
+        let request:MessagesRequest=serde_json::from_value(json!({"model":"gpt-6-astra","messages":[],"tools":[{"name":"catalog","description":description,"input_schema":{"type":"object"}}]})).unwrap();
+        let body = build_chatgpt_responses_body(&request);
+        assert_eq!(body["tools"][0]["description"], description);
     }
-
     fn chatgpt_test_token() -> ChatGptToken {
         ChatGptToken {
             access_token: "access".to_string(),
@@ -9343,6 +9413,11 @@ mod tests {
         stable_client_conversation_id: Option<&str>,
     ) -> ChatGptPreparedRequest {
         ChatGptPreparedRequest {
+            attempts: {
+                let budget = UpstreamRetryBudget::new(Default::default());
+                budget.delivery.commit();
+                budget
+            },
             body,
             responses_correlation: crate::responses::ResponsesCorrelation::default(),
             marker_mode: ReasoningMarkerMode::Strict,
@@ -9438,9 +9513,15 @@ mod tests {
         mut stream: BoxStream<'static, Result<ProviderEvent, ProviderError>>,
     ) -> Vec<Result<SseEvent, ProviderError>> {
         let mut events = Vec::new();
+        let mut convert = aisub2api_protocol::responses::ResponsesStreamConverter::new();
         while let Some(event) = stream.next().await {
             match event {
-                Ok(event) => events.extend(event.into_normalized_events().into_iter().map(Ok)),
+                Ok(event) => events.extend(
+                    convert
+                        .process_event(&event.event().data)
+                        .into_iter()
+                        .map(Ok),
+                ),
                 Err(error) => events.push(Err(error)),
             }
         }
@@ -10413,6 +10494,7 @@ mod tests {
             },
             raw_log: crate::raw_log::RawLogOptions::default(),
             remote_models: Arc::new(RwLock::new(ChatGptModelCatalog::default())),
+            fallback_catalog: Arc::new(AtomicBool::new(false)),
             cached_rate_limits: Arc::new(Mutex::new(CachedRateLimits {
                 snapshots: Vec::new(),
                 fetched_at: None,
@@ -10592,32 +10674,36 @@ mod tests {
                     let endpoint = sse_tool_call_server(sse_body.to_string()).await;
                     let mut provider = test_chatgpt_provider(endpoint).await.with_raw_log(raw_log);
                     provider.auth = ChatGptAuth::for_test_with_token(Some(chatgpt_test_token()));
-                    let request = crate::provider::NativeResponsesRequest {
-                        body: json!({
-                            "model": "gpt-6.2-astra",
-                            "stream": true,
-                            "store": false,
-                            "input": [{"role": "user", "content": "probe-marker-1"}],
-                            "tools": [{
-                                "type": "function",
-                                "name": "bash",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "command": {"type": "string"},
-                                        "description": {"type": "string"},
-                                        "sandbox_permissions": {"type": "string"},
-                                        "justification": {"type": "string"}
-                                    },
-                                    "required": ["description", "command"]
-                                }
-                            }]
-                        }),
-                        headers: HeaderMap::new(),
-                    };
+                    let request = json!({
+                        "model": "gpt-6.2-astra",
+                        "stream": true,
+                        "store": false,
+                        "input": [{"role": "user", "content": "probe-marker-1"}],
+                        "tools": [{
+                            "type": "function",
+                            "name": "bash",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {"type": "string"},
+                                    "description": {"type": "string"},
+                                    "sandbox_permissions": {"type": "string"},
+                                    "justification": {"type": "string"}
+                                },
+                                "required": ["description", "command"]
+                            }
+                        }]
+                    });
 
                     let mut response = provider
-                        .responses(request, None)
+                        .send_native(
+                            request,
+                            HeaderMap::new(),
+                            None,
+                            &provider.responses_policy("gpt-6.2-astra").unwrap(),
+                            provider.auth.get_existing_token().await.unwrap(),
+                            UpstreamRetryBudget::new(provider.request_policy),
+                        )
                         .await
                         .expect("native responses request should succeed");
                     while let Some(item) = response.stream.next().await {
@@ -10743,7 +10829,7 @@ mod tests {
             ]
         });
 
-        normalize_chatgpt_native_responses_body(&mut body, true);
+        normalize_chatgpt_native_tool_strict_defaults(body.as_object_mut().unwrap());
 
         assert_eq!(body["tools"][0]["strict"], json!(false));
         assert_eq!(body["tools"][1]["strict"], json!(false));
